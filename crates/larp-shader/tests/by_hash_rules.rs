@@ -35,8 +35,8 @@ fn see_through_tiled_shadows_are_lane_pairs() {
         let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
         assert_eq!(rule, Some(Rule::LanePairs), "{name} ({hash:016x})");
         assert!(
-            STRIPPED_GONE.contains(&hash),
-            "{name} ({hash:016x}): its stripped form is not gone"
+            !STRIPPED_GONE.contains(&hash),
+            "{name} ({hash:016x}): LanePairs entry must not stay in STRIPPED_GONE"
         );
     }
 }
