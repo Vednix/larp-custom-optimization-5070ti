@@ -326,6 +326,9 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        // Compiled host pipelines kept for the next run, as at the title's
+        // exit ([`exit`]).
+        larp_gpu::pipeline::save_pipeline_cache();
     }
     host::terminate_process(process, code)
 }

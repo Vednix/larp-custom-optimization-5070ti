@@ -160,8 +160,9 @@ fn install_console_ctrl_handler() {
             shutdown();
             // Compiled host pipelines kept for the next run: the default
             // handler ends the process, and a console's close leaves it
-            // about 5 s, so the queued blobs get half a second and the
-            // lists the rest.
+            // about 5 s, so the lists are written, then the queued blobs
+            // get half a second (a save another path has running is
+            // waited for that long and 3 s more).
             larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
         }
         0 // FALSE: continue to default handler after pads are released.
