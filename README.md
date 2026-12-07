@@ -32,7 +32,7 @@ You **do not need CLI knowledge or an AI assistant** to configure, precompile, b
    - **Step 1:** Click **"Browse..."** and select your game folder (`game_scarlett_master.exe` + `shaders.rpf`).
    - **Step 2:** If the NVIDIA row shows a warning, click **"Fix 4 GB Cap + 2 GB Heap (Admin)"**. If `blake3` is flagged missing, click **"Install blake3 (pip)"**.
    - **Step 3:** Click **"Precompile All (10 Phases)"**. The detailed progress window opens automatically and seals `warm-manifest-v1.bin` when finished.
-   - **Step 4:** Pick your FPS cap (`30`, `40`, or `60`) and click **Play — Xbox Series X** or **Series S**.
+   - **Step 4:** Configure **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next game start), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — available for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S**. Use Section 4 for **1-click Export / Import `.zip`** save transfers.
 
 ---
 
@@ -98,6 +98,21 @@ Scripts live under [`tools/pso-precompiler/`](tools/pso-precompiler/).
 - **`Compile-Unseen.cmd`** (or `python run_v123_compiler.py --unseen-only series-x`) — compiles Phases 8–10 only.
 - CLI flags: `--preview`, `--rebuild`, `--phases p1,p2`, `--exe <path>`, `--no-ui`. Checkpoints save after every batch in `pattern-evidence\checkpoint.json` for safe resume.
 
+### Using This Precompiler & Launcher with Original (Stock) LARP vs `v1.2.4.1`
+Can a user run these tools with **official unmodified LARP (`v1.2.4` / `v1.2.3`)**? **Yes**, with two rules:
+
+| Feature / Tool | Stock Official LARP (`v1.2.4`) | Modified `v1.2.4.1` (This Fork) | Notes |
+|---|---|---|---|
+| **10-Phase Precompiler (`run_v123_compiler.py`)** | **Works 100%** | **Works 100%** | Auto-reads `bin\launch.ps1` so `warm-manifest-v1.bin` matches your exact `larp.exe` and launch switches. |
+| **GUI Launcher (`Larp-Launcher.cmd`)** | **Works 100%** | **Works 100%** | Resolution, RT presets (`Series X` & `S`), Upscaler, FG, FPS, progress & Save Manager all write standard INI files. |
+| **Save & Config Manager (`Manage-Saves.cmd`)** | **Works 100%** | **Works 100%** | Local backups, slots, and cross-PC `.zip` transfers use standard `data\7952987A\`, `options.ini`, `controls.ini`. |
+| **NVIDIA 2 GB Shader Heap (`nv-profile --mb 2048`)** | **Works 100%** | **Works 100%** | Built into upstream LARP. |
+| **NVIDIA Unlimited Cache (`--cache-unlimited`)** | Manual in NVIDIA Control Panel / App | **1-Click Admin CLI** | Stock `larp.exe` lacks `0x00AC8497` NvAPI support; Launcher detects stock builds and reminds you to set *Shader Cache Size = Unlimited* manually. |
+| **Stability/CPU Patches (`#2811`, `#2549`+`#2586`, `#2673`, `#2514`, `#2813`, TLS hotpaths, `LARP_FRAME_STATS`)** | Not included | **Included** | Eliminates NVIDIA `#433` black meshes, adds wave32 tiled shadow replacements, async PSOs, 0.5 ms timer, and TLS locks. |
+
+> [!WARNING]
+> **Always precompile using the exact same `bin\larp.exe` you play with.** Windows stores `%LOCALAPPDATA%\D3DSCache\` per executable path, `warm-manifest-v1.bin` hashes the `larp.exe` build, and `v1.2.4.1` includes shader translation fixes (`#2811` / `#2549` / `#2586`) that produce different `.dxil`/`.blob` hashes from stock `v1.2.4`. Never copy a `.blob` cache compiled by stock `v1.2.4` into `v1.2.4.1` (or vice versa).
+
 ---
 
 ## 5. Fixing NVIDIA's 4 GB Shader Cache Cap (`#2512`)
@@ -116,19 +131,30 @@ This edition keeps `data\` and `cache\` **self-contained inside its own folder**
 
 Run **`Manage-Saves.cmd`** (interactive menu) or [`tools/save-manager/manage_saves.ps1`](tools/save-manager/manage_saves.ps1) *(all destructive actions automatically create `auto-safety-*.zip` first)*:
 
-- **Backup now:** `Manage-Saves.cmd backup -Label before-test`
-- **Portable PC Transfer:**
-  1. Run `Manage-Saves.cmd export-portable`
-  2. Copy `backups\portable-gtavi-save-config-*.zip` to your new PC's LARP folder
-  3. Run `Manage-Saves.cmd import-portable -Zip ".\portable-gtavi-save-config-....zip"` (and run `configure.cmd` / Launcher if the game directory path changed)
+- **Quick Backup vs Export Portable `.zip`:**
+  - **Quick Backup** (`Manage-Saves.cmd backup -Label before-test`): creates a fast timestamped local snapshot inside `backups\`.
+  - **Export Portable `.zip`** (`Manage-Saves.cmd export-portable` or **"Export Portable .zip"** in Launcher): lets you pick any destination (USB drive, cloud folder, Desktop) and bundles `data\7952987A\{saves,settings.ini,menu_style.ini,storage\settings}`, `options.ini`, `controls.ini`, `bundle-manifest.json`, and `LEIA-ME-PORTATIL.txt`.
+- **Importing / Portable PC Transfer (`import-portable`):**
+  1. On your new PC (or after a reinstall), click **"Import .zip / Restore"** in `Larp-Launcher.cmd` or run `Manage-Saves.cmd import-portable -Zip ".\portable-gtavi-save-config-....zip"`.
+  2. It automatically takes a safety backup (`auto-safety-before-restore-*.zip`) before replacing saves/configs and **intentionally does NOT overwrite the target PC's `game-dir.txt`** so a different drive letter/path never breaks launching.
 - **Named Save Slots:** `slot-save -Slot main`, `slot-load -Slot main`, `slot-new -Slot fresh`
 - **Reset:** `reset-config` (resets F10 + controls + XML while keeping saves), `reset-save`, or `reset-all`.
 
 ---
 
-## 7. Benchmarks & Empirical Validation
+## 7. Benchmarks, Version Evolution & Gameplay Coverage (`12.37 h` Logged)
 
-### Real Gameplay Coverage Validation (`v1.2.3.1`, > 3 hours across Series X & Series S)
+### Version Comparison vs Original (Stock) LARP (`17` Deduplicated Sessions, `12.37 h` Play)
+| Version / Setup | Logged Playtime | Known Shaders (`created-shaders.bin`) | Known / Precompiled PSOs | Key Empirical Results & Newly Detected Shaders |
+|---|---:|---:|---:|---|
+| **Stock LARP (without offline precompiler)** | `0 → 12.37 h` | Organic only: plateaus at `~19,064 / 25,893` (`73.6%`) | Organic only: `60,620` (`7 h`) → `~88,805` (`12.4 h`) | Leaves **`6,829` (`26.4%`) `SGD5` shaders** & **`~139,662` unseen/predicted PSOs** uncompiled until first camera encounter; cold menu hold `1,175.3 s` (`19m 35s` on `v1.2.0`); stock 4 GB NVIDIA cache eviction triggers `1,632 – 2,293 ms` stutters even from `.blob`. |
+| **`v1.1.12` (Early Catalog Discovery)** | **`2.08 h`** (`9` sessions) | `19,061 → 19,064` | `88,698 → 88,744` (`368 → 475` `quad_mask`, `3,030 → 3,486` `drawn`) | First warm startup timings **`17.4 – 27.5 s`** (`83,354` skipped with `.blob`), establishing the baseline catalog from Series X & Series S captures. |
+| **`v1.2.0` (Endurance + Co-occurrence V1)** | **`7.04 h`** (`2` sessions, incl. `6.96 h` run) | `8,576` organic + `19,064` donor | `60,620` organic + `1,801` Mesh+Pixel test (`57,367` blobs) | Measured `1,175.3 s` cold compile without warm-manifest and confirmed organic discovery plateaus far below the static `shaders.rpf` shader pool. |
+| **`v1.2.3` (7-Phase Offline Precompiler)** | Offline baseline (`0 h` extra play) | **`25,893`** (**`+6,829`** extracted from `shaders.rpf` `SGD5`) | **`199,725`** queued → **`160,496` `.blob`s** (`11.20 GiB`) + **`29,983` DXILs** (`1.25 GiB`) | Clean non-VM compile baseline: **`3,570 s` (`59m 30s`)**; reached **100%** of extractable non-geometry-shader `SGD5` DXBC containers. |
+| **`v1.2.3.1` (Custom Patches + Play Audit)** | **`3.26 h`** (`6` sessions, SX & SS) | `25,893` seeded (`0` misses) | **`88,805`** base → `89,382` live (`+564` gameplay PSOs tracked) | **`564 / 564` (`100.0%`)** `.blob` hit rate in play (`created_in_play_compiled = 0`, `shader_cache_misses = 0`); warm menu ready in **`16.4 – 18.1 s`** (`82,358 – 83,056` skipped via `warm-manifest-v1.bin`); exposed per-exe `D3DSCache` + NVIDIA 4 GB cap (`2,293.0 ms` max driver stall). |
+| **`v1.2.4.1` (This 10-Phase Edition)** | Cumulative **`12.37 h`** seed + ongoing | **`25,893`** (+27% faster wave32 translator) | **`228,467`** items (**`+28,742`** unseen Phases 8–10 via `PS09` `99.92%`) | Adds `PS09` (`25,450 / 25,471`) + `SGD5` `fx_hash`/signature matching (`Phases 8–10`), NVIDIA `--cache-unlimited`, `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, GUI Launcher & Save Manager. *(Final artifact counts will be updated once ongoing compile finishes.)* |
+
+### Real Gameplay Coverage Validation (`v1.2.3.1`, 3.26 hours across Series X & Series S)
 - **Runtime pipeline blob cache hit rate:** **`564 / 564` (`100.0%`)** of new PSOs encountered in play were already precompiled as `.blob`s on disk (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
 - **Series S vs Series X Bottleneck Profile (Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x):**
   | Console Mode | Draws / frame (median / max) | CPU `prep` (median / max) | Base FPS (median) | GPU Busy (median) | Peak VRAM |

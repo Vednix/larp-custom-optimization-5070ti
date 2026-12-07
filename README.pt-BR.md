@@ -32,7 +32,7 @@ Você **não precisa saber usar terminal ou IA** para usar este projeto:
    - **Passo 1:** Clique em **"Selecionar pasta..."** e escolha a pasta do jogo (onde fica `game_scarlett_master.exe` e `shaders.rpf`).
    - **Passo 2:** Se aparecer aviso em laranja na linha da NVIDIA, clique em **"Corrigir Limite 4 GB + Heap (Admin)"**. Se `blake3` estiver ausente, clique em **"Instalar blake3 (pip)"**.
    - **Passo 3:** Clique em **"Pré-Compilar Tudo (10 Fases)"** e acompanhe na barra de progresso (ao terminar, o selo `warm-manifest-v1.bin` é gravado automaticamente).
-   - **Passo 4:** Escolha o limite de FPS (`30`, `40` ou `60`) e clique em **Jogar — Xbox Series X** ou **Series S**.
+   - **Passo 4:** Configure **Resolução** (`720p`–`4K` ou Ultrawide `21:9`/`32:9`, aplicada no próximo início), **Preset de Ray Tracing** (`RT Off / Mínimo`, `Otimizado`, `Padrão Console` ou `Ultra` — disponível tanto para **Series X** quanto **Series S**), **Upscaler**, **Frame Gen** e **FPS** (`30`/`40`/`60`), e clique em **Jogar — Xbox Series X** ou **Series S**. Use a Seção 4 para **Exportar / Importar `.zip` em 1 clique**.
 
 ---
 
@@ -99,6 +99,21 @@ Os scripts estão em [`tools/pso-precompiler/`](tools/pso-precompiler/).
 - **`Compile-Unseen.cmd`** (ou `python run_v123_compiler.py --unseen-only series-x`) — compila apenas Fases 8–10.
 - Flags opcionais: `--preview`, `--rebuild`, `--phases fase1,fase2`, `--exe <caminho>`, `--no-ui`. Interrupções salvam progresso em `pattern-evidence\checkpoint.json` (retoma do último lote).
 
+### Posso usar este pré-compilador e launcher com o LARP original (stock `v1.2.4`)?
+**Sim**, com duas regras importantes:
+
+| Recurso / Ferramenta | LARP Original (Stock `v1.2.4`) | Edição Modificada `v1.2.4.1` | Observação |
+|---|---|---|---|
+| **Pré-Compilador 10 Fases (`run_v123_compiler.py`)** | **Funciona 100%** | **Funciona 100%** | Lê `bin\launch.ps1` automaticamente para selar `warm-manifest-v1.bin` com o mesmo perfil do seu `larp.exe`. |
+| **Launcher Gráfico (`Larp-Launcher.cmd`)** | **Funciona 100%** | **Funciona 100%** | Resolução, presets de RT (`SX` & `SS`), Upscaler, FG, FPS, progresso e Save Manager gravam nos INIs oficiais. |
+| **Gerenciador de Saves (`Manage-Saves.cmd`)** | **Funciona 100%** | **Funciona 100%** | Backups, slots e transferência portátil `.zip` usam `data\7952987A\`, `options.ini` e `controls.ini` padrão. |
+| **Heap NVIDIA 2 GB (`nv-profile --mb 2048`)** | **Funciona 100%** | **Funciona 100%** | Comando já existente no LARP oficial. |
+| **Cache Ilimitado NVIDIA (`--cache-unlimited`)** | Ajustar manual no Painel NVIDIA / App | **Automático via CLI/Admin** | O binário stock não tem a flag `0x00AC8497`; o launcher detecta o binário stock e avisa para deixar *Cache de Shader = Ilimitado* no Painel NVIDIA. |
+| **Patches extras (`#2811`, `#2549`+`#2586`, `#2673`, `#2514`, `#2813`, locks TLS, `LARP_FRAME_STATS`)** | Não incluídos | **Incluídos** | Corrige malhas pretas `#433`, completa sombras quadriculadas wave32, ativa PSOs async, timer 0,5 ms e TLS sem trava. |
+
+> [!WARNING]
+> **Compile sempre usando o mesmo `bin\larp.exe` com o qual você vai jogar.** O Windows separa `%LOCALAPPDATA%\D3DSCache\` por caminho de `.exe`, o `warm-manifest-v1.bin` valida a assinatura da build, e a `v1.2.4.1` altera a tradução DXIL de mesh/sombras (`#2811` / `#2549` / `#2586`). Nunca misture cache `.blob` compilado no stock `v1.2.4` com o executável `v1.2.4.1` (nem o contrário).
+
 ---
 
 ## 5. Corrigindo o Limite de 4 GB do Driver NVIDIA (`#2512`)
@@ -115,32 +130,38 @@ Os scripts estão em [`tools/pso-precompiler/`](tools/pso-precompiler/).
 
 Cada instalação (`1.2.4.1\`) salva **exclusivamente dentro da própria pasta `data\` e `cache\`**.
 
-Use **`Manage-Saves.cmd`** (menu interativo) ou [`tools/save-manager/manage_saves.ps1`](tools/save-manager/manage_saves.ps1) via CLI *(qualquer restauração, troca de slot ou reset cria um backup automático `auto-safety-*.zip` antes)*:
+Use **`Manage-Saves.cmd`** (menu interativo), a Seção 4 do **`Larp-Launcher.cmd`**, ou [`tools/save-manager/manage_saves.ps1`](tools/save-manager/manage_saves.ps1) via CLI *(qualquer restauração, troca de slot ou reset cria um backup automático `auto-safety-*.zip` antes)*:
 
-- **Backup:** `Manage-Saves.cmd backup -Label antes-teste`
-- **Pacote portátil para outro PC:**
-  1. Rode `Manage-Saves.cmd export-portable`
-  2. Copie o `.zip` de `backups\portable-gtavi-save-config-*.zip` para a pasta do LARP no outro PC
-  3. Rode `Manage-Saves.cmd import-portable -Zip ".\portable-gtavi-save-config-....zip"` (e rode `configure.cmd` ou use o `Larp-Launcher.cmd` se o diretório do jogo mudar)
+- **Diferença entre Backup Rápido vs Exportar `.zip` Portátil:**
+  - **Backup Rápido** (`Manage-Saves.cmd backup -Label antes-teste`): tira um retrato instantâneo e salva direto em `backups\` dentro da própria pasta do LARP.
+  - **Exportar `.zip` Portátil** (`Manage-Saves.cmd export-portable` ou **"Exportar .zip Portátil"** no Launcher): abre o diálogo para salvar onde quiser (pendrive, Área de Trabalho, nuvem) e empacota saves + `settings.ini` + `menu_style.ini` + `storage\settings` + `options.ini` + `controls.ini` + `bundle-manifest.json` + guia `LEIA-ME-PORTATIL.txt`.
+- **Como Importar no outro PC (ou restaurar depois):**
+  1. Feche o jogo (`larp.exe` precisa estar parado).
+  2. Clique em **"Importar .zip / Restaurar"** no `Larp-Launcher.cmd` (ou rode `Manage-Saves.cmd import-portable -Zip ".\portable-gtavi-save-config-....zip"`).
+  3. Ele cria automaticamente um `auto-safety-before-restore-*.zip` antes de sobrescrever e **preserva o `game-dir.txt` da máquina destino**, evitando quebrar caminhos de disco diferentes entre PCs.
 - **Slots:** `slot-save -Slot nome`, `slot-load -Slot nome`, `slot-new -Slot novo`
 - **Redefinir:** `reset-config` (F10 + controles + XML mantendo o save), `reset-save` ou `reset-all`.
 
 ---
 
-## 7. Benchmarks & Evidências Empíricas
+## 7. Benchmarks, Comparativo de Versões & Horas de Jogo (`12,37 h` Registradas)
 
-### Validação de cobertura em gameplay real (`v1.2.3.1`, > 3h de sessão Series X + Series S)
-- **Taxa de acerto do cache de pipelines em jogo:** **`564 / 564` (`100,0%`)** dos novos PSOs solicitados em gameplay já estavam em `.blob` no disco (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
-- **Comparação Series S vs Series X (Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x):**
-  | Modo | Draws / frame (mediana / máx) | `prep` CPU (mediana / máx) | FPS base (mediana) | Uso GPU (mediana) | VRAM pico |
-  |---|---:|---:|---:|---:|---:|
-  | **Xbox Series S** | `1.624` / `4.842` (até `11.320`) | `4,0–7,0 ms` / `18,5 ms` | **`28,1 – 29,0 FPS`** *(cap 30)* | `47% – 66%` | `7,46 GB` |
-  | **Xbox Series X** | `5.676 – 6.108` / `14.624` | `7,3–8,9 ms` / `37,0 ms` | **`22,4 – 24,8 FPS`** | `63%` *(folga por gargalo CPU)* | `10,84 GB` |
+### Evolução das Versões vs LARP Original (`17` Sessões Únicas, `12,37 h` de Gameplay)
+| Versão / Setup | Horas de Jogo | Shaders Conhecidos (`created-shaders.bin`) | PSOs Conhecidos / Compilados | Resultados Empíricos & Novos Shaders Detectados |
+|---|---:|---:|---:|---|
+| **LARP Original Stock (sem pré-compilador offline)** | `0 → 12,37 h` | Orgânico: estaciona em `~19.064 / 25.893` (`73,6%`) | Orgânico: `60.620` (`7 h`) → `~88.805` (`12,4 h`) | Deixa **`6.829` shaders `SGD5` (`26,4%`)** e **`~139.662` pipelines inéditos/previstos** sem compilar até você visitar a área; menu inicial frio levou `1.175,3 s` (`19m 35s` na `v1.2.0`); limite 4 GB da NVIDIA gera travadas de `1.632 – 2.293 ms` mesmo com `.blob`. |
+| **`v1.1.12` (Descoberta Inicial)** | **`2,08 h`** (`9` sessões) | `19.061 → 19.064` | `88.698 → 88.744` (`368 → 475` `quad_mask`, `3.030 → 3.486` `drawn`) | Primeiras medições de startup quente (**`17,4 – 27,5 s`**, pulando `83.354` PSOs), formando o catálogo base em Series X e Series S. |
+| **`v1.2.0` (Sessão Longa + Teste V1)** | **`7,04 h`** (`2` sessões, incl. `6,96 h`) | `8.576` orgânicos + `19.064` doador | `60.620` orgânicos + teste `1.801` Mesh+Pixel (`57.367` blobs) | Confirmou espera fria de `1.175,3 s` sem manifest e o teto da descoberta orgânica diante do acervo estático de `shaders.rpf`. |
+| **`v1.2.3` (Pré-Compilador 7 Fases)** | Baseline offline (`0 h` extra) | **`25.893`** (**`+6.829`** extraídos de `shaders.rpf` `SGD5`) | **`199.725`** na fila → **`160.496` `.blob`s** (`11,20 GiB`) + **`29.983` DXILs** (`1,25 GiB`) | Baseline limpo sem VM: **`3.570 s` (`59m 30s`)**; atingiu **100%** dos shaders DXBC `SGD5` não-geometry presentes no disco do jogo. |
+| **`v1.2.3.1` (Patches + Auditoria em Jogo)** | **`3,26 h`** (`6` sessões, SX & SS) | `25.893` (zero misses) | **`88.805`** base → `89.382` live (`+564` PSOs em gameplay) | **`564 / 564` (`100,0%`)** de acerto `.blob` em jogo (`created_in_play_compiled = 0`, `shader_cache_misses = 0`); menu pronto em **`16,4 – 18,1 s`** (`82.358 – 83.056` pulados via `warm-manifest-v1.bin`); revelou gargalo `D3DSCache` 4 GB (`2.293,0 ms`). |
+| **`v1.2.4.1` (Edição Atual — 10 Fases)** | Base acumulada **`12,37 h`** | **`25.893`** (tradutor wave32 +27% rápido) | **`228.467`** itens (**`+28.742`** inéditos Fases 8–10 via `PS09` `99,92%`) | Soma Fases 8–10 (`PS09` `25.450 / 25.471` + `SGD5` `fx_hash`/assinaturas), `--cache-unlimited`, `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, Launcher GUI e Save Manager. *(Números finais desta compilação serão inseridos ao término.)* |
 
-### Baseline limpo de pré-compilação (7 Fases na `v1.2.3`, sem VM em paralelo)
-- **Itens processados (7 fases):** `199.725` em **`3.570 s` (`59m 30s`)**
-- **Artefatos gerados:** `160.496` blobs `.blob` (`11,20 GiB`) + `29.983` shaders DXIL (`1,25 GiB`)
+### Comparação Series S vs Series X (`v1.2.3.1`, Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x)
+| Modo | Draws / frame (mediana / máx) | `prep` CPU (mediana / máx) | FPS base (mediana) | Uso GPU (mediana) | VRAM pico |
+|---|---:|---:|---:|---:|---:|
+| **Xbox Series S** | `1.624` / `4.842` (até `11.320`) | `4,0–7,0 ms` / `18,5 ms` | **`28,1 – 29,0 FPS`** *(cap 30)* | `47% – 66%` | `7,46 GB` |
+| **Xbox Series X** | `5.676 – 6.108` / `14.624` | `7,3–8,9 ms` / `37,0 ms` | **`22,4 – 24,8 FPS`** | `63%` *(folga por gargalo CPU)* | `10,84 GB` |
 
 ### Escopo atualizado da `v1.2.4.1` (10 Fases)
 - **Catálogo unificado:** `228.467` itens (`4.404` chaves em `drawn-pipelines.txt`, `603` chaves em `quad-pipelines.txt`, `25.893` containers DXBC).
-- *Nota metodológica:* durante o início da Fase 1 da primeira compilação da `v1.2.4.1`, uma VM rodava em paralelo no host; portanto, o tempo de relógio dessa compilação inicial não deve ser comparado diretamente com o baseline limpo de `59m 30s`.
+- *Nota metodológica:* durante o início da Fase 1 da primeira compilação da `v1.2.4.1`, uma VM rodava em paralelo no host; portanto, o tempo de relógio dessa compilação inicial não deve ser comparado diretamente com o baseline limpo de `59m 30s` (`3.570 s`).

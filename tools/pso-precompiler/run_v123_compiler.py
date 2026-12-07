@@ -35,8 +35,9 @@ LOCK = EVIDENCE / "worker.lock"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-sys.path.insert(0, str(TOOLS))
-sys.path.insert(0, str(TOOLS / "blake3_deps"))
+for _p in (ROOT, TOOLS, TOOLS / "blake3_deps"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from blake3 import blake3  # noqa: E402
 import predict_pipelines_v123 as pred  # noqa: E402
@@ -311,6 +312,40 @@ def load_or_build_plan(
     return plan, plan_sha
 
 
+def read_options_frame_rate() -> str:
+    opt = ROOT / "options.ini"
+    if opt.is_file():
+        for line in opt.read_text(encoding="utf-8", errors="ignore").splitlines():
+            t = re.sub(r"[;#].*$", "", line).strip()
+            if "=" in t:
+                k, v = [x.strip().lower() for x in t.split("=", 1)]
+                if k == "frame_rate" and v in ("30", "40", "60"):
+                    return v
+    return "60"
+
+
+def read_launch_ps1_env(exe_path: Path, dlss_dir: Path, fsr_dir: Path) -> dict[str, str] | None:
+    """Extract active $env:LARP_* literals from <exe_bin>\\launch.ps1 so warm-manifest matches gameplay."""
+    ps1 = exe_path.parent / "launch.ps1"
+    if not ps1.is_file():
+        return None
+    parsed: dict[str, str] = {
+        "LARP_CACHE_DIR": str(CACHE),
+        "LARP_DATA_DIR": str(ROOT / "data"),
+        "LARP_FRAME_RATE": read_options_frame_rate(),
+        "LARP_DLSS_PATH": str(dlss_dir),
+        "LARP_FSR_PATH": str(fsr_dir),
+    }
+    pat = re.compile(r"^\s*\$env:(LARP_[A-Z0-9_]+)\s*=\s*['\"]([^'\"]*)['\"]")
+    for line in ps1.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        m = pat.match(line)
+        if m:
+            parsed[m.group(1)] = m.group(2)
+    return parsed
+
+
 def launch_larp(
     title: Path,
     console: str,
@@ -323,31 +358,41 @@ def launch_larp(
     fsr_dir = exe_bin / "fsr" if (exe_bin / "fsr").is_dir() else (ROOT / "bin" / "fsr")
     env = {k: v for k, v in os.environ.items() if not k.startswith("LARP_")}
     if match_gameplay_env:
-        # Match 1.2.4.1/bin/launch.ps1 non-RUNTIME_ONLY variables so warm-manifest-v1.bin shares the exact same identity!
+        # Read launch.ps1 beside exe_path so warm-manifest-v1.bin matches BOTH stock v1.2.4 and custom v1.2.4.1!
+        gameplay_env = read_launch_ps1_env(exe_path, dlss_dir, fsr_dir)
+        if gameplay_env is not None:
+            env.update(gameplay_env)
+        else:
+            env.update(
+                {
+                    "LARP_CACHE_DIR": str(CACHE),
+                    "LARP_DATA_DIR": str(ROOT / "data"),
+                    "LARP_FRAME_RATE": read_options_frame_rate(),
+                    "LARP_DLSS_PATH": str(dlss_dir),
+                    "LARP_FSR_PATH": str(fsr_dir),
+                    "LARP_DS_TRIGGERS": "0",
+                    "LARP_PROMPTS": "auto",
+                    "LARP_TRAINER": "1",
+                    "LARP_PIPELINE_BLOBS": "1",
+                    "LARP_PRELOAD_FLUSH_S": "1800",
+                    "LARP_DSTORAGE_STAGING_MB": "128",
+                    "LARP_DLSS_CROP_PADDING": "1",
+                    "LARP_DESCRIPTOR_STRIPES": "1",
+                    "LARP_TEXTURE_AT_CACHE": "1",
+                    "LARP_COPY_MEMO": "1",
+                    "LARP_OPT_SHADOW_CACHE": "1",
+                }
+            )
+        # Apply only RUNTIME_ONLY + LARP_PRELOAD_* switches on top of launch.ps1's identity:
         env.update(
             {
-                "LARP_CACHE_DIR": str(CACHE),
-                "LARP_DATA_DIR": str(ROOT / "data"),
-                "LARP_FRAME_RATE": "60",
-                "LARP_DLSS_PATH": str(dlss_dir),
-                "LARP_FSR_PATH": str(fsr_dir),
-                "LARP_DS_TRIGGERS": "0",
-                "LARP_PROMPTS": "auto",
-                "LARP_TRAINER": "1",
-                "LARP_PIPELINE_BLOBS": "1",
                 "LARP_KEEP_GRAPHICS_PIPELINES": "0",
                 "LARP_KEEP_DRAWN_PIPELINES": "0",
-                "LARP_PRELOAD_FLUSH_S": "1800",
-                "LARP_DSTORAGE_STAGING_MB": "128",
-                "LARP_DLSS_CROP_PADDING": "1",
-                "LARP_DESCRIPTOR_STRIPES": "1",
-                "LARP_TEXTURE_AT_CACHE": "1",
-                "LARP_COPY_MEMO": "1",
-                "LARP_OPT_SHADOW_CACHE": "1",
-                "LARP_LOG": "info",
                 "LARP_PRELOAD": "1",
                 "LARP_PRELOAD_THREADS": "16",
+                "LARP_PRELOAD_FLUSH_S": "1800",
                 "LARP_PIPELINE_HOLD_PRIORITY": "normal",
+                "LARP_LOG": "info",
                 "NO_COLOR": "1",
             }
         )
