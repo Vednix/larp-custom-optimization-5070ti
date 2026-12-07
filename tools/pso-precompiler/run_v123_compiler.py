@@ -208,14 +208,64 @@ def prepare_seed_catalog(plan: dict) -> None:
         shutil.copy2(pipelines_bin, BASELINE)
 
 
+def seed_dstorage_cache() -> int:
+    dst_ds = CACHE / "dstorage"
+    src_ds = ROOT.parent / "1.2.3" / "cache" / "dstorage"
+    if not src_ds.is_dir() or dst_ds == src_ds:
+        return 0
+    dst_ds.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for r, _dirs, files in os.walk(src_ds):
+        rel_dir = Path(r).relative_to(src_ds)
+        (dst_ds / rel_dir).mkdir(parents=True, exist_ok=True)
+        for fn in files:
+            s = Path(r) / fn
+            d = dst_ds / rel_dir / fn
+            if not d.exists():
+                link_or_copy(s, d)
+                count += 1
+    return count
+
+
+def seal_warm_manifest(title: Path, console: str, exe_path: Path, plan: dict) -> None:
+    """Write merged observed+PS09 catalogs into cache/pipelines and run a fast LARP_PRELOAD=1 seal pass."""
+    ps09_phase = next((p for p in plan["phases"] if p["id"] == "ps09_exact_unseen_pairs"), None)
+    combined = list(plan["seed_bodies"])
+    seen_keys = {pred.key_of(b) for b in combined}
+    quads_all = set(plan["observed_quads"])
+    if ps09_phase:
+        for b in ps09_phase["records"]:
+            k = pred.key_of(b)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                combined.append(b)
+        quads_all.update(ps09_phase.get("quad_keys", []))
+
+    PIPELINES.mkdir(parents=True, exist_ok=True)
+    write_merged_shaders(plan["shaders_map"], PIPELINES / "created-shaders.bin")
+    atomic(PIPELINES / "created-pipelines.bin", pred.frame_records(combined))
+    atomic(PIPELINES / "quad-pipelines.txt", ("\n".join(sorted(quads_all)) + "\n").encode("utf-8") if quads_all else b"")
+    atomic(PIPELINES / "drawn-pipelines.txt", ("\n".join(plan["observed_drawn"]) + "\n").encode("utf-8") if plan["observed_drawn"] else b"")
+
+    proc = launch_larp(title, console, PIPELINES, exe_path, match_gameplay_env=True)
+    proc.wait()
+    validate_log(False)
+
+
 UNSEEN_PHASE_IDS = ("ps09_exact_unseen_pairs", "sgd5_unseen_ms_only", "sgd5_unseen_fx_sig_pairs")
 
 
 def resolve_default_exe() -> Path:
+    own = ROOT / "bin" / "larp.exe"
+    if own.is_file():
+        return own
+    cand_1241 = ROOT.parent / "1.2.4.1" / "bin" / "larp.exe"
+    if cand_1241.is_file():
+        return cand_1241
     cand_1231 = ROOT.parent / "1.2.3.1" / "bin" / "larp.exe"
     if cand_1231.is_file():
         return cand_1231
-    return ROOT / "bin" / "larp.exe"
+    return own
 
 
 def load_or_build_plan(
@@ -261,36 +311,77 @@ def load_or_build_plan(
     return plan, plan_sha
 
 
-def launch_larp(title: Path, console: str, pipeline_dir: Path, exe_path: Path = EXE) -> subprocess.Popen:
+def launch_larp(
+    title: Path,
+    console: str,
+    pipeline_dir: Path,
+    exe_path: Path = EXE,
+    match_gameplay_env: bool = False,
+) -> subprocess.Popen:
     exe_bin = exe_path.parent
     dlss_dir = exe_bin / "dlss" if (exe_bin / "dlss").is_dir() else (ROOT / "bin" / "dlss")
     fsr_dir = exe_bin / "fsr" if (exe_bin / "fsr").is_dir() else (ROOT / "bin" / "fsr")
     env = {k: v for k, v in os.environ.items() if not k.startswith("LARP_")}
-    env.update(
-        {
-            "LARP_CACHE_DIR": str(CACHE),
-            "LARP_DATA_DIR": str(ROOT / "data"),
-            "LARP_PIPELINE_CACHE_DIR": str(pipeline_dir),
-            "LARP_FRAME_RATE": "30",
-            "LARP_DLSS_PATH": str(dlss_dir),
-            "LARP_FSR_PATH": str(fsr_dir),
-            "LARP_DS_TRIGGERS": "0",
-            "LARP_PROMPTS": "auto",
-            "LARP_TRAINER": "0",
-            "LARP_LOG": "info",
-            "LARP_PRELOAD": "1",
-            "LARP_PRELOAD_THREADS": "16",
-            "LARP_PIPELINE_HOLD_PRIORITY": "normal",
-            "LARP_PRELOAD_FLUSH_S": "1800",
-            "LARP_KEEP_GRAPHICS_PIPELINES": "0",
-            "LARP_KEEP_DRAWN_PIPELINES": "0",
-            "LARP_PIPELINE_BLOBS": "1",
-            "LARP_DSTORAGE_STAGING_MB": "128",
-            "LARP_FRAME_GENERATION": "off",
-            "LARP_UPSCALER": "off",
-            "NO_COLOR": "1",
-        }
-    )
+    if match_gameplay_env:
+        # Match 1.2.4.1/bin/launch.ps1 non-RUNTIME_ONLY variables so warm-manifest-v1.bin shares the exact same identity!
+        env.update(
+            {
+                "LARP_CACHE_DIR": str(CACHE),
+                "LARP_DATA_DIR": str(ROOT / "data"),
+                "LARP_FRAME_RATE": "60",
+                "LARP_DLSS_PATH": str(dlss_dir),
+                "LARP_FSR_PATH": str(fsr_dir),
+                "LARP_DS_TRIGGERS": "0",
+                "LARP_PROMPTS": "auto",
+                "LARP_TRAINER": "1",
+                "LARP_PIPELINE_BLOBS": "1",
+                "LARP_KEEP_GRAPHICS_PIPELINES": "0",
+                "LARP_KEEP_DRAWN_PIPELINES": "0",
+                "LARP_PRELOAD_FLUSH_S": "1800",
+                "LARP_DSTORAGE_STAGING_MB": "128",
+                "LARP_DLSS_CROP_PADDING": "1",
+                "LARP_DESCRIPTOR_STRIPES": "1",
+                "LARP_TEXTURE_AT_CACHE": "1",
+                "LARP_COPY_MEMO": "1",
+                "LARP_OPT_SHADOW_CACHE": "1",
+                "LARP_LOG": "info",
+                "LARP_PRELOAD": "1",
+                "LARP_PRELOAD_THREADS": "16",
+                "LARP_PIPELINE_HOLD_PRIORITY": "normal",
+                "NO_COLOR": "1",
+            }
+        )
+    else:
+        env.update(
+            {
+                "LARP_CACHE_DIR": str(CACHE),
+                "LARP_DATA_DIR": str(ROOT / "data"),
+                "LARP_PIPELINE_CACHE_DIR": str(pipeline_dir),
+                "LARP_FRAME_RATE": "60",
+                "LARP_DLSS_PATH": str(dlss_dir),
+                "LARP_FSR_PATH": str(fsr_dir),
+                "LARP_DS_TRIGGERS": "0",
+                "LARP_PROMPTS": "auto",
+                "LARP_TRAINER": "1",
+                "LARP_LOG": "info",
+                "LARP_PRELOAD": "1",
+                "LARP_PRELOAD_THREADS": "16",
+                "LARP_PIPELINE_HOLD_PRIORITY": "normal",
+                "LARP_PRELOAD_FLUSH_S": "1800",
+                "LARP_KEEP_GRAPHICS_PIPELINES": "0",
+                "LARP_KEEP_DRAWN_PIPELINES": "0",
+                "LARP_PIPELINE_BLOBS": "1",
+                "LARP_DSTORAGE_STAGING_MB": "128",
+                "LARP_DLSS_CROP_PADDING": "1",
+                "LARP_OPT_SHADOW_CACHE": "1",
+                "LARP_DESCRIPTOR_STRIPES": "1",
+                "LARP_TEXTURE_AT_CACHE": "1",
+                "LARP_COPY_MEMO": "1",
+                "LARP_FRAME_GENERATION": "off",
+                "LARP_UPSCALER": "off",
+                "NO_COLOR": "1",
+            }
+        )
     arguments = [str(exe_path), "run", str(title), "--execute", "--console", console, "--", "-skipToIIS"]
     stderr_path = EVIDENCE / "batch.stderr.log"
     stdout_path = EVIDENCE / "batch.stdout.log"
@@ -356,6 +447,40 @@ def update_coverage(plan: dict) -> None:
     )
 
 
+def ensure_progress_ui() -> None:
+    """Launch the dark-mode progress GUI unless disabled (--no-ui) or already open."""
+    ui_script = ROOT / "show_v123_progress.py"
+    if not ui_script.is_file():
+        return
+    try:
+        ps_check = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\" | Where-Object { $_.CommandLine -like '*show_v123_progress.py*' } | Measure-Object | Select-Object -ExpandProperty Count",
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=5,
+        )
+        if ps_check.returncode == 0 and int((ps_check.stdout or "0").strip() or "0") > 0:
+            return
+    except Exception:
+        pass
+    py_exe = Path(sys.executable)
+    pythonw = py_exe.with_name("pythonw.exe")
+    runner = str(pythonw if pythonw.is_file() else py_exe)
+    subprocess.Popen(
+        [runner, str(ui_script)],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+
+
 def main() -> int:
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     game_dir, title = get_title_exe()
@@ -364,6 +489,7 @@ def main() -> int:
     preview = "--preview" in args
     rebuild = "--rebuild" in args
     unseen_only = "--unseen-only" in args
+    no_ui = "--no-ui" in args
     selected_phases: set[str] | None = set(UNSEEN_PHASE_IDS) if unseen_only else None
     exe_path = resolve_default_exe()
     console = "series-x"
@@ -386,7 +512,7 @@ def main() -> int:
             exe_path = Path(args[i])
         elif arg.startswith("--exe="):
             exe_path = Path(arg.split("=", 1)[1])
-        elif arg in {"--preview", "--rebuild", "--unseen-only"}:
+        elif arg in {"--preview", "--rebuild", "--unseen-only", "--no-ui"}:
             pass
         elif not arg.startswith("-"):
             raise ValueError(f"Console invalido: {arg}")
@@ -419,8 +545,11 @@ def main() -> int:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
-        print("Outra compilacao v1.2.3 ja esta em andamento.")
+        print("Outra compilacao ja esta em andamento.")
         return 2
+
+    if not no_ui:
+        ensure_progress_ui()
 
     try:
         if game_running():
@@ -478,6 +607,7 @@ def main() -> int:
         if check.get("plan_sha256") != plan_sha:
             check = initial_check
 
+        seed_dstorage_cache()
         prod_scope = find_prod_scope()
         known_blobs = scan_blobs(prod_scope)
         if not (EVIDENCE / "original.txt").exists() and known_blobs:
@@ -803,6 +933,7 @@ def main() -> int:
             check["phase_done"] = 0
             save_json(check_path, check)
 
+        seal_warm_manifest(title, console, exe_path, plan)
         update_coverage(plan)
         save_json(
             STATE,

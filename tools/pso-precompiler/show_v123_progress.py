@@ -1,4 +1,4 @@
-"""Live dark-mode progress UI for LARP v1.2.3 multi-phase shader & pipeline compiler."""
+"""Live dark-mode progress UI for LARP multi-phase shader & pipeline compiler."""
 
 import json
 import re
@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 ROOT_DIR = Path(__file__).resolve().parent
+VER_LABEL = ROOT_DIR.name if ROOT_DIR.name not in ("pso-precompiler", "tools") else "custom"
 EVIDENCE = ROOT_DIR / "pattern-evidence"
 STATE_PATH = EVIDENCE / "progress.json"
 LOG_PATH = EVIDENCE / "batch.stderr.log"
@@ -18,7 +19,7 @@ def fmt(number: int) -> str:
 
 
 root = tk.Tk()
-root.title("LARP 1.2.3 | Compilador Completo de Shaders & Pipelines")
+root.title(f"LARP {VER_LABEL} | Compilador Completo de Shaders & Pipelines")
 root.geometry("700x360")
 root.configure(bg="#14171d")
 root.resizable(True, False)
@@ -159,7 +160,7 @@ def refresh() -> None:
     try:
         info = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        lbl_phase.config(text="Inicializando compilador v1.2.3...")
+        lbl_phase.config(text=f"Inicializando compilador {VER_LABEL}...")
         lbl_subphase.config(text="Aguardando worker gerar plano e progresso...")
         root.after(1500, refresh)
         return
@@ -233,7 +234,7 @@ def refresh() -> None:
     else:
         bar_batch.config(maximum=batch_span, value=0)
         lbl_batch.config(text=f"Lote {fmt(b_start)}..{fmt(b_end)} iniciando...")
-        lbl_live.config(text=live.get("status", "Carregando catalogos e shaders no LARP v1.2.3..."))
+        lbl_live.config(text=live.get("status", f"Carregando catalogos e shaders no LARP {VER_LABEL}..."))
 
     ram_mb = live.get("ram_mb")
     vram_mb = live.get("vram_mb")
@@ -246,9 +247,10 @@ def refresh() -> None:
 
     b_sec = int(info.get("batch_seconds", 0))
     tot_sec = int(info.get("seconds", 0))
-    t_txt = f"Tempo do lote: {b_sec // 60}m {b_sec % 60:02d}s  •  Tempo acumulado: {tot_sec // 60}m"
-    if done > 0 and total > done and tot_sec > 0 and phase == "Compilando":
-        est_rem = max(0.0, (total - done) * (tot_sec / done) - b_sec) / 60.0
+    elapsed_all = tot_sec + b_sec
+    t_txt = f"Tempo do lote: {b_sec // 60}m {b_sec % 60:02d}s  •  Tempo acumulado: {elapsed_all // 60}m"
+    if effective_done >= 1000 and total > effective_done and elapsed_all > 30 and phase == "Compilando":
+        est_rem = max(0.0, (total - effective_done) * (elapsed_all / effective_done)) / 60.0
         t_txt += f"  •  Estimativa restante: ~{est_rem:.0f} min"
     lbl_timer.config(text=t_txt)
 
@@ -258,7 +260,7 @@ def refresh() -> None:
         if not notified_terminal:
             notified_terminal = True
             root.update_idletasks()
-            messagebox.showinfo("LARP 1.2.3 | Resultado", msg)
+            messagebox.showinfo(f"LARP {VER_LABEL} | Resultado", msg)
         return
 
     root.after(1500, refresh)

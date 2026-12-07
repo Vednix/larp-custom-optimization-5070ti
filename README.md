@@ -1,156 +1,145 @@
-# larp (Community Enhanced Fork)
+# LARP — Personal Optimized Edition (`v1.2.4.1`) + 10-Phase Offline Precompiler + Launcher & Save Manager
 
-[![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/gamingwithhomie/larp?label=latest%20stable)](https://github.com/gamingwithhomie/larp/releases/latest)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+**English** · **[Português (BR)](README.pt-BR.md)** · **[Original LARP v1.2.4 README (Unmodified)](readme.larp.md)**
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
-
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/gamingwithhomie/larp/discussions/909)**.
->
-> **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+> [!IMPORTANT]
+> **Modified Personal Build — No External Support Guarantee**
+> This branch is a **personal modified and precompiled edition** tailored to my own Windows NVIDIA desktop setup (with a unified GUI launcher, 10-phase offline shader/PSO precompiler, cherry-picked stability/CPU PRs, NVIDIA 4 GB cache fix, and Save/Config Manager).
+> - **Target hardware:** AMD Ryzen 7 5700X (8C/16T), NVIDIA GeForce RTX 5070 Ti 16 GB (Blackwell), 64 GB RAM, Windows 11.
+> - **No support guarantee** is provided for other GPUs (AMD/Intel) or third-party setups.
+> - **Original unmodified upstream `v1.2.4` README:** see **[readme.larp.md](readme.larp.md)**.
 
 ---
 
-## Documentation Hub
+## Table of Contents
 
-| Guide | What It Covers |
-|---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+1. [Quickstart for New Users (`Larp-Launcher.cmd`)](#1-quickstart-for-new-users-larp-launchercmd)
+2. [Technical Discoveries (Why ~89k Real PSOs Were Incomplete)](#2-technical-discoveries-why-89k-real-psos-were-incomplete)
+3. [What's New in `v1.2.4` + `v1.2.4.1` Custom Optimizations](#3-whats-new-in-v124--v1241-custom-optimizations)
+4. [Advanced CLI Guide — 10-Phase Offline Precompiler](#4-advanced-cli-guide--10-phase-offline-precompiler)
+5. [Fixing NVIDIA's 4 GB Shader Cache Cap (`#2512`)](#5-fixing-nvidias-4-gb-shader-cache-cap-2512)
+6. [Save & Config Manager (`Manage-Saves.cmd`) & Portable PC Transfers](#6-save--config-manager-manage-savescmd--portable-pc-transfers)
+7. [Benchmarks & Empirical Validation](#7-benchmarks--empirical-validation)
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## 1. Quickstart for New Users (`Larp-Launcher.cmd`)
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
+You **do not need CLI knowledge or an AI assistant** to configure, precompile, back up saves, or play:
+1. Install **Python 3.10+** on Windows (*"Add Python to PATH"* enabled).
+2. Double-click **`Larp-Launcher.cmd`** in the package root (switch between **English / Português** in the top-right corner at any time).
+3. In the dark-mode GUI:
+   - **Step 1:** Click **"Browse..."** and select your game folder (`game_scarlett_master.exe` + `shaders.rpf`).
+   - **Step 2:** If the NVIDIA row shows a warning, click **"Fix 4 GB Cap + 2 GB Heap (Admin)"**. If `blake3` is flagged missing, click **"Install blake3 (pip)"**.
+   - **Step 3:** Click **"Precompile All (10 Phases)"**. The detailed progress window opens automatically and seals `warm-manifest-v1.bin` when finished.
+   - **Step 4:** Pick your FPS cap (`30`, `40`, or `60`) and click **Play — Xbox Series X** or **Series S**.
 
-| Version | Branch / Release | Direct Source ZIP |
+---
+
+## 2. Technical Discoveries (Why ~89k Real PSOs Were Incomplete)
+
+Even after dozens of hours of play, runtime catalogs (`created-pipelines.bin`) plateaued around ~89k Pipeline State Objects (PSOs) because the engine only registers shaders and PSOs from areas actually drawn on screen.
+
+By reverse-engineering `shaders.rpf` (`tools/pso-precompiler/inspect_rpf9_pso.py`):
+- **`SGD5`**: `26,503` zlib-compressed DXBC containers (`25,889` unique hashes; `25,893` merged), complete with `<func>_<8hex_fx_hash>_Wrapped` symbol names and `ISG1` / `OSG1` / `HASH` chunks.
+- **`PS09`**: `25,471` Rockstar precompiled Xbox graphics PSO records. The trailing 16 bytes of each binding metadata block (`meta[sz - 28 : sz - 12]`) match **`DXBC HASH[4:20]`** byte-for-byte, mapping **`25,450 / 25,471` (`99.92%`)** of console graphics PSOs back to exact `SGD5` shader pairs offline!
+- **D3D12 Padding Canonicalization**: zeroing uninitialized padding bytes in `D3D12_DEPTH_STENCIL_DESC1` and `D3D12_BLEND_DESC` raises cross-run graphics pipeline recall from **13.6% → 81.8%** on Mesh+Pixel and **100%** on Mesh-only.
+
+### NVIDIA's 4 GB Global Cache Cap (`#2512`) & Per-Executable `D3DSCache`
+1. Windows/NVIDIA stores a separate `.dxcache` per executable path under `%LOCALAPPDATA%\D3DSCache\`, capped globally at **4096 MB (4 GiB)** by default (`0x00AC8497`). Because LARP's 85k+–228k PSOs exceed 4 GiB, old entries get evicted and NVIDIA synchronously rebuilds pipelines mid-game (`250 ms – 2,297 ms` stalls even with `.blob` files present).
+2. `v1.2.4.1` solves both halves: compiling fresh with `1.2.4.1\bin\larp.exe` (populating both `.blob`s and its own `D3DSCache`) + providing 1-click `nv-profile --mb 2048 --cache-unlimited`.
+
+---
+
+## 3. What's New in `v1.2.4` + `v1.2.4.1` Custom Optimizations
+
+### Upstream `v1.2.4` (`00af3db5`) + `upstream/main` (`7c24b49b`)
+- **`larp-shader` (`#2233`)**: **27% faster** wave32 shader translation.
+- **Warm Manifest (`#2007`)**: `warm-manifest-v1.bin` skips on-disk `.blob` pipelines in ~60 ms on startup.
+- **CPU hot-paths (`#1448`, `#1557`, `#1230`)**: zero-alloc `execute_own` fast path, redundant backbuffer barrier elision, fixed-function D3D12 state deduplication, and untouched empty command list skipping.
+- **Streamline / Detile / XGameSave (`#2014`, `#1716`, `#1717`, `#1760`)**: VRAM stability and save crash-recovery.
+
+### Custom & Audited PRs Integrated in `v1.2.4.1`
+| Area | Source | Effect |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| **NVIDIA Stale User-Data (`#433`)** | PR `#2811` | Eliminates black/flickering objects on NVIDIA mesh-shader pipelines via dynamic `USER_ZERO` row indexing. |
+| **Wave32 Tiled Shadows** | PR `#2549` + PR `#2586` | Places all **13** unreplaced `CS_ShadowRenderTiled*` shaders in `Rule::LanePairs`. |
+| **Async Post-Load PSOs** | PR `#2673` | `LARP_ASYNC_PIPELINES=1` compiles non-lasting graphics PSOs asynchronously after world load. |
+| **Guaranteed Cache Persistence** | PR `#2514` | Saves `created-pipelines.bin` & `warm-manifest-v1.bin` on F10 Restart, title exit, and console close. |
+| **0.5 ms Timer & Short Sleep** | PR `#2813` | `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` prevents `~1.56 ms` `Sleep(1)` oversleeps in non-audio polling loops. |
+| **Multi-Core Recording & TLS Locks** | Based on `5c43fe6` | Lock-free `TRACK_TLS` (512) / `SHADOW_TLS` (64) in `subrender.rs`, `HostList::stated_many`, `HostList::keep_pair`, `LARP_OPT_SHADOW_CACHE=1` (16-slot `KEPT_ANSWERS`), and `pipeline::bound()` TTAS. |
+| **DLSS / NIS / Frame Gen** | PR `#2785`, `#2650`, `#2111`, `#1416`, `#1558`, `#1811` | GPU settle across reset before rebuild allocations, native FG MV scale normalization, `LARP_DLSS_CROP_PADDING=1`, NaN/Inf/HDR sanitization, optional `0xD8` bias mask, `scale > 2/3` warning. |
+| **NVIDIA 4 GB Cap & Telemetry** | Custom `v1.2.4.1` | NvAPI `GetBaseProfile` (`0x00AC8497`) detection + `--cache-unlimited` in `nv-profile` + advisor warning; `LARP_FRAME_STATS=1` logs `GetProcessTimes` % CPU & waits without GPU timestamp overhead. |
+| **Offline GNU Build** | Custom `v1.2.4.1` | Agility SDK `.def` exports on MinGW (`apps/larp/build.rs`), `-luuid` link (`crates/larp-gpu/build.rs`), offline build without external `mimalloc`. |
 
 ---
 
-## 5-Step Quick Start
+## 4. Advanced CLI Guide — 10-Phase Offline Precompiler
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+Scripts live under [`tools/pso-precompiler/`](tools/pso-precompiler/).
 
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once.** In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
-   ```powershell
-   .\bin\larp.exe nv-profile --mb 2048
-   ```
-   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+### 10-Phase Breakdown (`228,467` Total Items on `v1.2.4.1`)
+| Phase | ID | Source | Items | `quad_mask` |
+|---:|---|---|---:|---:|
+| 1 | `base_observed` | Merged real gameplay catalogs (`1.1.12` + `1.2.0` + `1.2.3` + `1.2.3.1`) | `88,805` | `603` |
+| 2 | `quad_observed` | `quad_mask` variants across observed graphics states | `8,144` | `8,144` |
+| 3 | `pred_mesh_only` | Co-occurrence predicted Mesh-only PSOs | `6,426` | `0` |
+| 4 | `pred_mesh_pixel` | Co-occurrence predicted Mesh+Pixel PSOs | `62,579` | `0` |
+| 5 | `pred_vertex_pixel` | Co-occurrence predicted Vertex+Pixel PSOs | `11,049` | `0` |
+| 6 | `extra_rpf9_shaders` | Extra `SGD5` shaders from `shaders.rpf` | `6,634` | `0` |
+| 7 | `pred_quad_variants` | `quad_mask` variants for predicted PSOs | `17,736` | `17,736` |
+| 8 | `ps09_exact_unseen_pairs` | Exact unseen `PS09` pairs (`99.92%` mapped) | `3,290` | `1,803` |
+| 9 | `sgd5_unseen_ms_only` | Unseen `SGD5` Mesh-only shaders | `3,804` | `815` |
+| 10 | `sgd5_unseen_fx_sig_pairs` | Unseen `SGD5` pairs matched via `fx_hash` + `OSG1`/`ISG1`/RT | `20,000` | `0` |
+| **Seal** | `seal_warm_manifest` | Final `LARP_PRELOAD=1` pass using `launch.ps1`'s exact env to seal `warm-manifest-v1.bin` | — | — |
 
----
-
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
-|---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | If the fault is in **`amdxc64.dll`** during shader compilation, update to the newest **Windows AMD** package from the **AMD Radeon [Test]** pre-release and clear `Larp\cache` before relaunching. See [release channels](docs/releases.md#channels). |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/gamingwithhomie/larp/releases/latest) and later releases** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+### Commands
+- **`Compile-All-1241.cmd`** (or `python run_v123_compiler.py series-x --exe bin\larp.exe`) — runs all 10 phases + warm-manifest seal and auto-opens the live progress window.
+- **`Compile-Unseen.cmd`** (or `python run_v123_compiler.py --unseen-only series-x`) — compiles Phases 8–10 only.
+- CLI flags: `--preview`, `--rebuild`, `--phases p1,p2`, `--exe <path>`, `--no-ui`. Checkpoints save after every batch in `pattern-evidence\checkpoint.json` for safe resume.
 
 ---
 
-## Reporting Bugs (`larp zip-logs`)
+## 5. Fixing NVIDIA's 4 GB Shader Cache Cap (`#2512`)
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
-```
-
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
+- **Check status:** `bin\larp.exe nv-profile`
+- **1-Click Admin Fix:** run **`Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd`** (or click Fix in `Larp-Launcher.cmd`), which runs:
+  ```bat
+  bin\larp.exe nv-profile --mb 2048 --cache-unlimited
+  ```
 
 ---
 
-## What's Added in This Fork (Up to v1.1.11 / v1.1.11-amd)
+## 6. Save & Config Manager (`Manage-Saves.cmd`) & Portable PC Transfers
 
-### Recent Release Highlights
-- **v1.1.11 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE from `v1.1.7`–`v1.1.10`):**
-  - **Hot Drawn-Pipeline Residency (`drawn-pipelines.txt`):** Records only the graphics pipelines actual draws use (zero hot-path lock contention, saved every 20 s and on exit) and keeps that hot subset resident from your 2nd launch onward — eliminating first-use driving hitches on 16–32 GB PCs without needing 64 GB RAM. Includes a built-in 4 GiB Windows commit-headroom OOM guard, `LARP_PRELOAD=1` skip, and `LARP_KEEP_DRAWN_PIPELINES=0` opt-out.
-- **v1.1.11-amd (AMD Radeon [Pre-release Test]):**
-  - Includes everything from `v1.1.9` + `v1.1.10` + `v1.1.11` (`#819` float null UAV, `drawn-pipelines.txt`, +12% FPS speedups, direct mouse camera, Series S 4K UI cap, auto TAA bypass with FSR, since reverted) **plus**:
-  - **Pixel-shader `WaveReadLaneFirst` heap-index scalarization (#906, `LARP_HEAP_FIRST_LANE=1` on Windows AMD):** targets remaining `0x887A0006` low-VA view-heap page faults on RDNA 2/3/4 (`#151`, `#636`, `#430`) without touching compute shaders.
-  - **AMD `amdxc64.dll` compiler-crash survival (#669, `LARP_COMPILER_GUARD=1`):** catches parallel compiler access violations (`#208`) on worker threads, records bad keys to `warm-bad.txt`, replaces the worker, and caps default AMD workers at 8.
-  - **Opt-in AMD Radeon Anti-Lag 2 (#671, `F10 -> antilag2` or `LARP_ANTILAG2=1`)** and **Windows-only `LARP_NO_LIVE_QUADS` gate (#1039)** fixing `#1087` rainbow glass/glow on RDNA 4 under Linux/Proton.
-- **v1.1.10 (Cache: NONE):**
-  - **Direct 1:1 mouse camera ON by default** for KBM (`LARP_MOUSE_CAMERA=stick` or `0`/`off` to restore right-stick emulation).
-  - **Series S 4K UI overlay swapchain cap (#1071)**, **Series X shorthand sub-4K presets & virtual-HUD UI pool fix (#1024)**, **automatic game TAA bypass with DLSS/FSR/DittoSR (#518, `LARP_KEEP_GAME_TAA=1` opt-out)** (since reverted: under DLSS/FSR/DittoSR the title runs its FidelityFX path instead of TAA2, so there is no second temporal pass to bypass; `taa` at `default` now keeps the title's own value and `LARP_KEEP_GAME_TAA` is gone), **Series S mode 7→6 TAA2 fallback & auto-detected `dlss\`/`fsr\` folders (#444)**, **built-in RTX 40/50 MFG Unlocker `2x`–`6x` (#640)**, **F10 Streamline/larp FG pacing switch (#503)**, **opt-in warmed graphics pipeline residency (#915, `LARP_KEEP_GRAPHICS_PIPELINES=1`, 64 GB+ RAM)**, **bounded parallel DXC builds (#531)**, and 14 maintainer-merged CPU/memory/stability fixes (`#768`, `#778`, `#805`, `#809`, `#911`, `#914`, `#934`, `#939`, `#940`, `#1095`, `#1096`, `#1106`, `#1111`, `#1127`).
-- **v1.1.9 (Cache: NONE):**
-  - **Measured RTX 3070 Ti A/B speedup:** **+12% median FPS** (`20.9 → 23.4`), **-20% p95** (`60.3 → 48.0 ms`), **-21% p99** (`66.6 → 52.7 ms`), **-41% longest spike** (`714.5 → 420.6 ms`) via once-per-submission buffer uploads, AVX2 shadow diffing, lock-free `RangeSet`, and DirectStorage scratch reuse (`#926`, `#899`, `#820`, `#811`, `#827`, `#868`, `#866`).
-  - **RTX 5090 / Blackwell world-entry crash fix (#819)** (typed null UAVs match float channel formats), **8–12 GB VRAM pressure relief (#887, #641 `LARP_KEPT_MIPS_MB=512`)**, stale DLSS history reset (`#590`), and opt-in `LARP_REFLEX_SLEEP=0` (`#871`, `#770`).
-- **v1.1.8 (Cache: NONE):**
-  - Progressive host RAM leak fixed (`#795`, `#826`), 5-second periodic stutters removed (`#464`, `#497`), audio stutter/crackle fixed (`#515`, `#860` `LARP_AUDIO_LOCK=1`), hybrid-GPU laptop auto-selection (`#852`), DualSense R2 stuck-trigger fix (`#875`), 240Hz+ DSC borderless fix (`#804`), native `5120×1440` (`#508`), reversible F10 performance preset (`#824`), Linux/SteamOS/Proton `#755`/`#738`/`#720`/`#498`, and `v1.1.8-amd` live-quads breakthrough (`#353`/`#430`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
+This edition keeps `data\` and `cache\` **self-contained inside its own folder**.
 
-### Core Built-in Features
-- **10-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
-- **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
-- **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
+Run **`Manage-Saves.cmd`** (interactive menu) or [`tools/save-manager/manage_saves.ps1`](tools/save-manager/manage_saves.ps1) *(all destructive actions automatically create `auto-safety-*.zip` first)*:
+
+- **Backup now:** `Manage-Saves.cmd backup -Label before-test`
+- **Portable PC Transfer:**
+  1. Run `Manage-Saves.cmd export-portable`
+  2. Copy `backups\portable-gtavi-save-config-*.zip` to your new PC's LARP folder
+  3. Run `Manage-Saves.cmd import-portable -Zip ".\portable-gtavi-save-config-....zip"` (and run `configure.cmd` / Launcher if the game directory path changed)
+- **Named Save Slots:** `slot-save -Slot main`, `slot-load -Slot main`, `slot-new -Slot fresh`
+- **Reset:** `reset-config` (resets F10 + controls + XML while keeping saves), `reset-save`, or `reset-all`.
 
 ---
 
-## Building from Source
+## 7. Benchmarks & Empirical Validation
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+### Real Gameplay Coverage Validation (`v1.2.3.1`, > 3 hours across Series X & Series S)
+- **Runtime pipeline blob cache hit rate:** **`564 / 564` (`100.0%`)** of new PSOs encountered in play were already precompiled as `.blob`s on disk (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
+- **Series S vs Series X Bottleneck Profile (Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x):**
+  | Console Mode | Draws / frame (median / max) | CPU `prep` (median / max) | Base FPS (median) | GPU Busy (median) | Peak VRAM |
+  |---|---:|---:|---:|---:|---:|
+  | **Xbox Series S** | `1,624` / `4,842` (peak `11,320`) | `4.0–7.0 ms` / `18.5 ms` | **`28.1 – 29.0 FPS`** *(30 cap)* | `47% – 66%` | `7.46 GB` |
+  | **Xbox Series X** | `5,676 – 6,108` / `14,624` | `7.3–8.9 ms` / `37.0 ms` | **`22.4 – 24.8 FPS`** | `63%` *(CPU-bound headroom)* | `10.84 GB` |
 
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
+### Clean 7-Phase Precompile Baseline (`v1.2.3`, no concurrent VM)
+- **Total compiled items:** `199,725` in **`3,570 s` (`59m 30s`)**
+- **Generated artifacts:** `160,496` `.blob`s (`11.20 GiB`) + `29,983` DXIL shaders (`1.25 GiB`)
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
-
----
-
-## Credits, Contributors & License
-
-### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-
-### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made this fork possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` ([`MrStuffnStuff/larp-amd-linux`](https://github.com/MrStuffnStuff/larp-amd-linux)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
-
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
-
+### Updated `v1.2.4.1` Scope (10 Phases)
+- **Unified plan:** `228,467` items (`4,404` `drawn-pipelines.txt` keys, `603` `quad-pipelines.txt` keys, `25,893` DXBC containers).
+- *Benchmark methodology note:* during early Phase 1 of the initial `v1.2.4.1` compilation run, a concurrent VM was active on the host, so that run's wall-clock duration should not be used as a clean compilation-speed benchmark.

@@ -51,46 +51,40 @@ STAND_INS = {86: 28, 115: 28, 67: 10}
 def default_sources(root_123: Path, game_dir: Path | None = None) -> dict[str, list[Path] | Path | None]:
     larp_enhanced = root_123.parent
     local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-    active_1112 = local_app / "LarpOptimization" / "active-v1.1.12" / "cache" / "pipelines"
-    v1112 = larp_enhanced / "1.1.12" / "cache" / "pipelines"
-    v120 = larp_enhanced / "1.2.0" / "cache" / "pipelines"
-    v123 = root_123 / "cache" / "pipelines"
-    extra_bin = (
-        Path.home()
-        / "Documents"
-        / "ChatGPT"
-        / "Coisas do dia a dia"
-        / "larp-optimization"
-        / "target"
-        / "rpf9-evidence"
-        / "archive-extra-shaders.bin"
-    )
+    candidates = [
+        root_123 / "cache" / "pipelines",
+        larp_enhanced / "1.2.4.1" / "cache" / "pipelines",
+        larp_enhanced / "1.2.3.1" / "cache" / "pipelines",
+        larp_enhanced / "1.2.3" / "cache" / "pipelines",
+        larp_enhanced / "1.2.0" / "cache" / "pipelines",
+        larp_enhanced / "1.1.12" / "cache" / "pipelines",
+        local_app / "LarpOptimization" / "active-v1.1.12" / "cache" / "pipelines",
+    ]
+    seen_dirs: set[Path] = set()
+    pipe_dirs: list[Path] = []
+    for d in candidates:
+        rd = d.resolve() if d.exists() else d
+        if rd not in seen_dirs:
+            seen_dirs.add(rd)
+            pipe_dirs.append(d)
+
+    extra_bin = root_123 / "pattern-evidence" / "archive-extra-shaders.bin"
     shaders_rpf = (game_dir / "shaders.rpf") if game_dir else None
+    log_dirs = [
+        root_123 / "logs" / "sessions",
+        larp_enhanced / "1.2.3.1" / "logs" / "sessions",
+        larp_enhanced / "1.2.3" / "logs" / "sessions",
+    ]
+    log_files: list[Path] = []
+    for ld in log_dirs:
+        if ld.is_dir():
+            log_files.extend(sorted(ld.glob("*.log")))
     return {
-        "pipeline_catalogs": [
-            v123 / "created-pipelines.bin",
-            active_1112 / "created-pipelines.bin",
-            v1112 / "created-pipelines.bin",
-            v120 / "created-pipelines.bin",
-        ],
-        "shader_catalogs": [
-            v123 / "created-shaders.bin",
-            active_1112 / "created-shaders.bin",
-            v1112 / "created-shaders.bin",
-            v120 / "created-shaders.bin",
-        ],
-        "quad_files": [
-            v123 / "quad-pipelines.txt",
-            active_1112 / "quad-pipelines.txt",
-            v1112 / "quad-pipelines.txt",
-            v120 / "quad-pipelines.txt",
-        ],
-        "drawn_files": [
-            v123 / "drawn-pipelines.txt",
-            active_1112 / "drawn-pipelines.txt",
-            v1112 / "drawn-pipelines.txt",
-            v120 / "drawn-pipelines.txt",
-        ],
+        "pipeline_catalogs": [d / "created-pipelines.bin" for d in pipe_dirs],
+        "shader_catalogs": [d / "created-shaders.bin" for d in pipe_dirs],
+        "quad_files": [d / "quad-pipelines.txt" for d in pipe_dirs],
+        "drawn_files": [d / "drawn-pipelines.txt" for d in pipe_dirs],
+        "log_files": log_files,
         "extra_shaders_bin": extra_bin,
         "shaders_rpf": shaders_rpf,
     }
@@ -706,6 +700,11 @@ def build_all_phases(root_123: Path, game_dir: Path | None = None) -> dict:
             observed_drawn.update(
                 x.strip() for x in df.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()
             )
+    pso_wait_re = re.compile(r"\bpso=([0-9a-f]{32})\b")
+    for lf in sources.get("log_files", []):
+        if lf.is_file():
+            txt = lf.read_text(encoding="utf-8", errors="ignore")
+            observed_drawn.update(pso_wait_re.findall(txt))
 
     # Load and canonically deduplicate all observed real pipelines
     seed_bodies: list[bytes] = []
