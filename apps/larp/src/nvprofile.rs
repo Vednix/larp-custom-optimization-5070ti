@@ -11,6 +11,12 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+/// NVIDIA global shader disk-cache max size setting (`PS_SHADERDISKCACHE_MAX_SIZE_ID`, MB).
+pub const SHADER_CACHE_SIZE_SETTING: u32 = 0x00AC_8497;
+/// Driver default when `PS_SHADERDISKCACHE_MAX_SIZE_ID` is unset (4096 MB / 4 GiB).
+pub const SHADER_CACHE_SIZE_DEFAULT_MB: u32 = 4096;
+/// Value meaning "Unlimited" shader disk-cache size (`u32::MAX`).
+pub const SHADER_CACHE_SIZE_UNLIMITED: u32 = u32::MAX;
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
@@ -132,6 +138,7 @@ struct Api {
     load_settings: unsafe extern "C" fn(Session) -> i32,
     save_settings: unsafe extern "C" fn(Session) -> i32,
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
+    get_base_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
@@ -181,6 +188,7 @@ impl Api {
                 load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
                 save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
+                get_base_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0xDA84_66A0, "NvAPI_DRS_GetBaseProfile")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
                 create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
@@ -246,12 +254,19 @@ impl Drs {
         Ok(from_unicode(&info.name))
     }
 
-    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+    fn base_profile(&self) -> Result<Handle> {
+        let mut handle: Handle = std::ptr::null_mut();
+        let status = unsafe { (self.api.get_base_profile)(self.session, &mut handle) };
+        if status != OK {
+            bail!("NvAPI_DRS_GetBaseProfile failed ({status})");
+        }
+        Ok(handle)
+    }
+
+    fn dword_setting(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        match unsafe {
-            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
-        } {
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
             OK => Ok(Some(u32::from_le_bytes(
                 setting.current[..4].try_into().expect("4 bytes"),
             ))),
@@ -260,17 +275,35 @@ impl Drs {
         }
     }
 
-    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+    fn set_dword_setting(&self, profile: Handle, id: u32, value: u32) -> Result<()> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        setting.id = SHADER_HEAP_SETTING;
+        setting.id = id;
         setting.kind = 0; // NVDRS_DWORD_TYPE
-        setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
+        setting.current[..4].copy_from_slice(&value.to_le_bytes());
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
             return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
+    }
+
+    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.dword_setting(profile, SHADER_HEAP_SETTING)
+    }
+
+    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+        self.set_dword_setting(profile, SHADER_HEAP_SETTING, bytes)
+    }
+
+    fn shader_cache_size(&self) -> Result<Option<u32>> {
+        let base = self.base_profile()?;
+        self.dword_setting(base, SHADER_CACHE_SIZE_SETTING)
+    }
+
+    fn set_shader_cache_size(&self, mb: u32) -> Result<()> {
+        let base = self.base_profile()?;
+        self.set_dword_setting(base, SHADER_CACHE_SIZE_SETTING, mb)
     }
 
     fn create_profile(&self, name: &str) -> Result<Handle> {
@@ -327,6 +360,17 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+pub fn describe_shader_cache_size(value: Option<u32>) -> String {
+    match value {
+        None => format!(
+            "not overridden (driver default ~{SHADER_CACHE_SIZE_DEFAULT_MB} MB / 4 GiB; may evict LARP's 85k+ pipelines — use --cache-unlimited as Admin)"
+        ),
+        Some(SHADER_CACHE_SIZE_UNLIMITED) => "Unlimited (0xFFFFFFFF)".to_owned(),
+        Some(0) => "Disabled (0 MB)".to_owned(),
+        Some(mb) => format!("{mb} MB (0x{mb:08X})"),
+    }
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
     for exe in exes {
@@ -340,6 +384,39 @@ pub fn status(exes: &[String]) -> Result<()> {
             None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
         }
     }
+    println!(
+        "global NVIDIA shader disk cache (0x{SHADER_CACHE_SIZE_SETTING:08X}): {}",
+        describe_shader_cache_size(drs.shader_cache_size()?)
+    );
+    Ok(())
+}
+
+/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
+/// driver is present and global shader disk cache is explicitly configured,
+/// `Some(None)` if still at driver default (~4 GiB), or `None` if no NVIDIA driver.
+pub fn query_shader_cache_mb() -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    drs.shader_cache_size().ok()
+}
+
+pub fn set_shader_cache(mb: Option<u32>, unlimited: bool) -> Result<()> {
+    let value = if unlimited {
+        SHADER_CACHE_SIZE_UNLIMITED
+    } else if let Some(mb) = mb {
+        if mb == 0 {
+            bail!("--cache-mb 0 is invalid; pass at least 10240 (10 GB) or --cache-unlimited");
+        }
+        mb
+    } else {
+        bail!("neither --cache-mb nor --cache-unlimited was given");
+    };
+    let drs = Drs::open()?;
+    drs.set_shader_cache_size(value)?;
+    drs.save()?;
+    println!(
+        "global NVIDIA shader disk cache set to {}. Start the game again for it to apply.",
+        describe_shader_cache_size(Some(value))
+    );
     Ok(())
 }
 
@@ -406,6 +483,19 @@ pub fn remove() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_cache_size_formatting_covers_default_mb_and_unlimited() {
+        assert!(describe_shader_cache_size(None).contains("4096 MB"));
+        assert_eq!(
+            describe_shader_cache_size(Some(16384)),
+            "16384 MB (0x00004000)"
+        );
+        assert_eq!(
+            describe_shader_cache_size(Some(u32::MAX)),
+            "Unlimited (0xFFFFFFFF)"
+        );
+    }
 
     #[test]
     fn a_refused_write_asks_for_an_administrator_prompt() {

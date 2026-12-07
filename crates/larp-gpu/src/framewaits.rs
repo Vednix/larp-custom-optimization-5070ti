@@ -34,6 +34,57 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+fn frame_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_FRAME_STATS")
+            .and_then(|v| v.to_str().map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether call/sleep/fence/CPU timing collection is active (`LARP_CARD_TIMES` or `LARP_FRAME_STATS=1`).
+#[inline]
+pub(crate) fn stats_enabled() -> bool {
+    crate::cardzones::times() || frame_stats_on()
+}
+
+/// Logs process-wide CPU usage (% of logical processors and equivalent active threads) over `elapsed_secs`.
+pub(crate) fn process_cpu_line(elapsed_secs: f64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    if elapsed_secs <= 0.05 {
+        return;
+    }
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+    );
+    // SAFETY: valid process handle and four stack-allocated FILETIME out-pointers.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return;
+    }
+    let (kernel_now, user_now) = (to_u64(k), to_u64(u));
+    let mut prev = PREV.lock().unwrap_or_else(|err| err.into_inner());
+    let Some((kernel_prev, user_prev)) = prev.replace((kernel_now, user_now)) else {
+        return;
+    };
+    // FILETIME units are 100 ns (1e-7 s).
+    let kernel_cores = kernel_now.saturating_sub(kernel_prev) as f64 * 1e-7 / elapsed_secs;
+    let user_cores = user_now.saturating_sub(user_prev) as f64 * 1e-7 / elapsed_secs;
+    let active_threads = kernel_cores + user_cores;
+    let logical = std::thread::available_parallelism().map_or(1, usize::from);
+    let pct = (active_threads / logical as f64) * 100.0;
+    tracing::info!(
+        "  process CPU (LARP_FRAME_STATS): {pct:.1}% of {logical} logical processors ({active_threads:.2} active threads eq: user {user_cores:.2}, kernel {kernel_cores:.2})"
+    );
+}
+
 /// A call of the title's into the layer that its frame's threads make.
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -122,12 +173,12 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !stats_enabled() || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
+        Call::Execute if crate::cardzones::times() => happened(Then::Execute),
         _ => {}
     }
     Timed(Some((what, Instant::now())))
@@ -147,7 +198,7 @@ impl Drop for Timed {
 
 /// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
+    if us > 0 && stats_enabled() {
         SLEPT[0].fetch_add(1, Relaxed);
         SLEPT[1].fetch_add(us, Relaxed);
     }
@@ -171,7 +222,7 @@ const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !stats_enabled() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,7 +235,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
 pub(crate) fn reached(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !stats_enabled() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,7 +299,7 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
+    if !stats_enabled() {
         return sleep();
     }
     let key = at + 1;

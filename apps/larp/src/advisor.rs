@@ -25,6 +25,19 @@ pub fn check() {
         }
     }
 
+    // 1b. NVIDIA global shader disk-cache cap check (#2512: default ~4 GiB evicts LARP's 85k+ PSOs)
+    if let Some(cache_mb) = crate::nvprofile::query_shader_cache_mb() {
+        if cache_mb.is_none_or(|mb| mb < 16_384) {
+            eprintln!(
+                "advisor: NVIDIA global Shader Cache Size is currently {} — LARP's ~85k+ pipelines exceed ~4 GiB and may be evicted and rebuilt in D3DSCache (#2512).",
+                crate::nvprofile::describe_shader_cache_size(cache_mb)
+            );
+            eprintln!(
+                "advisor: Run `larp nv-profile --cache-unlimited` as Administrator (or Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd)."
+            );
+        }
+    }
+
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));

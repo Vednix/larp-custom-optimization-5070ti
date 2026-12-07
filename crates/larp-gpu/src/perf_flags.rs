@@ -67,6 +67,16 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_shadow_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SHADOW_CACHE",
+        "expanded lock-free TLS shadow cache",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
