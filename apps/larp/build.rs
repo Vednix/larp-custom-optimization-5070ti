@@ -44,6 +44,12 @@ fn main() {
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let def_path = out_dir.join("larp_agility.def");
+        std::fs::write(&def_path, "EXPORTS\n  D3D12SDKVersion DATA\n  D3D12SDKPath DATA\n")
+            .unwrap_or_else(|e| panic!("{}: {e}", def_path.display()));
+        println!("cargo:rustc-link-arg-bins={}", def_path.display());
     }
     replacements();
 }
