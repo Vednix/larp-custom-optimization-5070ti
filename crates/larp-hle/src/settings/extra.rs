@@ -490,6 +490,10 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // Compiled host pipelines kept before the new process starts, which
+    // reads them at its start (as the window's close does,
+    // `lifecycle::end`).
+    larp_gpu::pipeline::save_pipeline_cache();
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");

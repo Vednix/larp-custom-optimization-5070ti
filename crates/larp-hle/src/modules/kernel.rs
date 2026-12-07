@@ -238,6 +238,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    // Compiled host pipelines kept for the next run, as at the window's
+    // close (`lifecycle::end`).
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
 }
 

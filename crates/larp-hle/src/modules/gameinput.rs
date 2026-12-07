@@ -158,6 +158,9 @@ fn install_console_ctrl_handler() {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
+            // Compiled host pipelines kept for the next run: the default
+            // handler ends the process (a console's close gives 5 s).
+            larp_gpu::pipeline::save_pipeline_cache();
         }
         0 // FALSE: continue to default handler after pads are released.
     }
