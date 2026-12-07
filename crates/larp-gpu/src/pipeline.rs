@@ -1014,8 +1014,28 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    save_pipeline_cache_within(std::time::Duration::from_secs(2));
+}
+
+/// [`save_pipeline_cache`] with the queued blobs given at most `drain` to be
+/// written: a console's close (`CTRL_CLOSE_EVENT`) leaves the process about
+/// five seconds before Windows ends it, and the lists are written after the
+/// drain. Once a run: every exit path calls it (the window's close, F10
+/// Restart, the title's exit, the console's), and a second caller waits for
+/// the first save and writes nothing. Said at info when done, with the time
+/// it took, so a log that lacks the line shows a save the process did not
+/// live to finish.
+pub fn save_pipeline_cache_within(drain: std::time::Duration) {
+    static SAVED: std::sync::Once = std::sync::Once::new();
+    SAVED.call_once(|| {
+        let began = std::time::Instant::now();
+        blobs::end(drain);
+        blobs::save_created();
+        tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: compiled pipelines and the creations list kept for the next run"
+        );
+    });
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
