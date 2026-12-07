@@ -1,0 +1,779 @@
+"""Multi-phase pipeline & shader compiler orchestrator for LARP v1.2.3."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pickle
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TOOLS = ROOT / "tools"
+EVIDENCE = ROOT / "pattern-evidence"
+CACHE = ROOT / "cache"
+PIPELINES = CACHE / "pipelines"
+SHADERS_CACHE = CACHE / "shaders"
+BATCH = CACHE / "pattern-batch"
+EXE = ROOT / "bin" / "larp.exe"
+GAME_DIR_FILE = ROOT / "game-dir.txt"
+
+STATE = EVIDENCE / "progress.json"
+CHECK = EVIDENCE / "checkpoint.json"
+JOURNAL = EVIDENCE / "batches.jsonl"
+COVERAGE = EVIDENCE / "coverage.json"
+BASELINE = EVIDENCE / "before.bin"
+PLAN_JSON = EVIDENCE / "plan.json"
+PLAN_CACHE = EVIDENCE / "plan_cache.pkl"
+LOCK = EVIDENCE / "worker.lock"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(TOOLS / "blake3_deps"))
+
+from blake3 import blake3  # noqa: E402
+import predict_pipelines_v123 as pred  # noqa: E402
+
+
+def get_title_exe() -> tuple[Path, Path]:
+    if not GAME_DIR_FILE.is_file():
+        raise FileNotFoundError(f"game-dir.txt nao encontrado em {ROOT}")
+    game_dir = Path(GAME_DIR_FILE.read_text(encoding="utf-8-sig").splitlines()[0].strip())
+    title = game_dir / "game_scarlett_master.exe"
+    if not title.is_file():
+        raise FileNotFoundError(f"Executavel do jogo nao encontrado: {title}")
+    return game_dir, title
+
+
+def atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".new")
+    temp.write_bytes(data)
+    for attempt in range(10):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.15)
+
+
+def save_json(path: Path, value: object) -> None:
+    atomic(path, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def game_running() -> bool:
+    result = subprocess.check_output(
+        ["tasklist", "/FI", "IMAGENAME eq larp.exe", "/FO", "CSV", "/NH"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return b'"larp.exe"' in result.lower()
+
+
+def scan_blobs(scope: Path | None) -> set[str]:
+    if scope is None or not scope.is_dir():
+        return set()
+    names: set[str] = set()
+    with os.scandir(scope) as top:
+        for d in top:
+            if not d.is_dir() or len(d.name) != 2:
+                continue
+            with os.scandir(d.path) as sub:
+                for f in sub:
+                    if f.is_file() and not f.name.endswith(".tmp"):
+                        rel = f"{d.name}/{f.name}"
+                        if re.fullmatch(r"[0-9a-f]{2}/[0-9a-f]{30}", rel):
+                            names.add(rel)
+    return names
+
+
+def count_blobs_fast(scope: Path | None) -> int:
+    if scope is None or not scope.is_dir():
+        return 0
+    total = 0
+    with os.scandir(scope) as top:
+        for d in top:
+            if not d.is_dir() or len(d.name) != 2:
+                continue
+            with os.scandir(d.path) as sub:
+                for f in sub:
+                    if f.is_file() and not f.name.endswith(".tmp"):
+                        total += 1
+    return total
+
+
+def parse_live_progress_from_log() -> tuple[int | None, int | None]:
+    log_path = EVIDENCE / "batch.stderr.log"
+    if not log_path.is_file():
+        return None, None
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as f:
+            head = ANSI_RE.sub("", f.read(min(size, 65536)).decode("utf-8", errors="replace"))
+            if size > 65536:
+                f.seek(max(0, size - 131072))
+                tail = ANSI_RE.sub("", f.read().decode("utf-8", errors="replace"))
+            else:
+                tail = head
+        m_q = re.search(r"listed=(\d+)\s+queued=(\d+)\s+quad_mask_variants=(\d+)", head) or re.search(
+            r"listed=(\d+)\s+queued=(\d+)\s+quad_mask_variants=(\d+)", tail
+        )
+        queued = (int(m_q.group(2)) + int(m_q.group(3))) if m_q else None
+        m_rem = re.findall(r"(\d+)\s+being made", tail)
+        rem = int(m_rem[-1]) if m_rem else None
+        return queued, rem
+    except OSError:
+        return None, None
+
+
+def count_shader_dxils(sh_dir: Path) -> int:
+    if not sh_dir.is_dir():
+        return 0
+    total = 0
+    with os.scandir(sh_dir) as top:
+        for d in top:
+            if not d.is_dir():
+                continue
+            with os.scandir(d.path) as sub:
+                for f in sub:
+                    if f.is_file() and not f.name.endswith(".tmp"):
+                        total += 1
+    return total
+
+
+def find_prod_scope() -> Path | None:
+    if not PIPELINES.is_dir():
+        return None
+    matches = sorted(PIPELINES.glob("blobs-windows-*-plain"))
+    return matches[0] if matches else None
+
+
+def verify_blob(data: bytes) -> bool:
+    return (
+        data[:8] == b"VICBLOB1"
+        and len(data) >= 33
+        and int.from_bytes(data[8:16], "little") == len(data) - 32
+        and blake3(data[32:]).digest()[:16] == data[16:32]
+    )
+
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        try:
+            if os.path.samefile(src, dst):
+                return
+        except OSError:
+            pass
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def write_merged_shaders(shaders_map: dict[bytes, bytes], out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = out_path.with_suffix(".bin.new")
+    with temp.open("wb") as f:
+        f.write(pred.TAG_SHADERS)
+        for sh_le in sorted(shaders_map):
+            c = shaders_map[sh_le]
+            f.write(int(len(c)).to_bytes(4, "little"))
+            f.write(c)
+    os.replace(temp, out_path)
+
+
+def prepare_seed_catalog(plan: dict) -> None:
+    PIPELINES.mkdir(parents=True, exist_ok=True)
+    shaders_bin = PIPELINES / "created-shaders.bin"
+    pipelines_bin = PIPELINES / "created-pipelines.bin"
+    quads_txt = PIPELINES / "quad-pipelines.txt"
+    drawn_txt = PIPELINES / "drawn-pipelines.txt"
+
+    write_merged_shaders(plan["shaders_map"], shaders_bin)
+    atomic(pipelines_bin, pred.frame_records(plan["seed_bodies"]))
+    atomic(quads_txt, ("\n".join(plan["observed_quads"]) + "\n").encode("utf-8") if plan["observed_quads"] else b"")
+    atomic(drawn_txt, ("\n".join(plan["observed_drawn"]) + "\n").encode("utf-8") if plan["observed_drawn"] else b"")
+
+    if not BASELINE.exists():
+        shutil.copy2(pipelines_bin, BASELINE)
+
+
+def load_or_build_plan(game_dir: Path, force_rebuild: bool = False) -> tuple[dict, str]:
+    sources = pred.default_sources(ROOT, game_dir)
+    sig_parts = []
+    for key in ("pipeline_catalogs", "shader_catalogs", "quad_files", "drawn_files"):
+        for p in sources[key]:
+            if p.is_file():
+                st = p.stat()
+                sig_parts.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
+    extra_p = sources["extra_shaders_bin"]
+    if extra_p and extra_p.is_file():
+        st = extra_p.stat()
+        sig_parts.append(f"{extra_p}:{st.st_size}:{st.st_mtime_ns}")
+    sig_parts.append(f"script:{(TOOLS / 'predict_pipelines_v123.py').stat().st_mtime_ns}")
+    input_sig = hashlib.sha256("\n".join(sig_parts).encode("utf-8")).hexdigest()
+
+    if not force_rebuild and PLAN_CACHE.is_file():
+        try:
+            cached = pickle.loads(PLAN_CACHE.read_bytes())
+            if cached.get("input_sig") == input_sig:
+                return cached["plan"], cached["plan_sha256"]
+        except Exception:
+            pass
+
+    plan = pred.build_all_phases(ROOT, game_dir)
+    h = hashlib.sha256()
+    h.update(json.dumps(plan["summary"], sort_keys=True).encode("utf-8"))
+    for p in plan["phases"]:
+        h.update(p["id"].encode("utf-8"))
+        h.update(len(p["records"]).to_bytes(8, "little"))
+    plan_sha = h.hexdigest()
+
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    save_json(PLAN_JSON, {**plan["summary"], "plan_sha256": plan_sha})
+    try:
+        atomic(PLAN_CACHE, pickle.dumps({"input_sig": input_sig, "plan_sha256": plan_sha, "plan": plan}))
+    except Exception:
+        pass
+    return plan, plan_sha
+
+
+def launch_larp(title: Path, console: str, pipeline_dir: Path) -> subprocess.Popen:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LARP_")}
+    env.update(
+        {
+            "LARP_CACHE_DIR": str(CACHE),
+            "LARP_DATA_DIR": str(ROOT / "data"),
+            "LARP_PIPELINE_CACHE_DIR": str(pipeline_dir),
+            "LARP_FRAME_RATE": "30",
+            "LARP_DLSS_PATH": str(ROOT / "bin" / "dlss"),
+            "LARP_FSR_PATH": str(ROOT / "bin" / "fsr"),
+            "LARP_DS_TRIGGERS": "0",
+            "LARP_PROMPTS": "auto",
+            "LARP_TRAINER": "0",
+            "LARP_LOG": "info",
+            "LARP_PRELOAD": "1",
+            "LARP_PRELOAD_THREADS": "16",
+            "LARP_PIPELINE_HOLD_PRIORITY": "normal",
+            "LARP_PRELOAD_FLUSH_S": "1800",
+            "LARP_KEEP_GRAPHICS_PIPELINES": "0",
+            "LARP_KEEP_DRAWN_PIPELINES": "0",
+            "LARP_PIPELINE_BLOBS": "1",
+            "LARP_DSTORAGE_STAGING_MB": "256",
+            "LARP_KEPT_MIPS_MB": "1024",
+            "LARP_FRAME_GENERATION": "off",
+            "LARP_UPSCALER": "off",
+            "NO_COLOR": "1",
+        }
+    )
+    arguments = [str(EXE), "run", str(title), "--execute", "--console", console, "--", "-skipToIIS"]
+    stderr_path = EVIDENCE / "batch.stderr.log"
+    stdout_path = EVIDENCE / "batch.stdout.log"
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+        return subprocess.Popen(
+            arguments,
+            cwd=ROOT,
+            env=env,
+            stdout=out,
+            stderr=err,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            startupinfo=startup,
+        )
+
+
+def validate_log(requires_stored_shaders: bool) -> dict:
+    raw_text = (EVIDENCE / "batch.stderr.log").read_text(encoding="utf-8", errors="replace")
+    text = ANSI_RE.sub("", raw_text)
+    if requires_stored_shaders and "without_a_stored_shader=0" not in text:
+        raise RuntimeError("Lote reportou shader sem conteiner armazenado (without_a_stored_shader != 0)")
+    m_done = re.search(r"preload done, leaving made=(\d+) blobs_not_written=0", text)
+    if not m_done:
+        raise RuntimeError("Preload nao confirmou conclusao com blobs_not_written=0")
+    m_made = re.search(
+        r"every queued one is made.*?made=(\d+).*?loaded_with_blob=(\d+).*?skipped_with_blob=(\d+).*?created_without_blob=(\d+)",
+        text,
+    )
+    return {
+        "made": int(m_done.group(1)),
+        "loaded_with_blob": int(m_made.group(2)) if m_made else None,
+        "skipped_with_blob": int(m_made.group(3)) if m_made else None,
+        "created_without_blob": int(m_made.group(4)) if m_made else None,
+    }
+
+
+def update_coverage(plan: dict) -> None:
+    after = PIPELINES / "created-pipelines.bin"
+    if not (BASELINE.exists() and after.exists()):
+        return
+    base_keys = {pred.key_of(b) for b in pred.iter_pipeline_records(BASELINE)}
+    obs_keys = {pred.key_of(b) for b in pred.iter_pipeline_records(after)}
+    new_keys = obs_keys - base_keys
+    pred_keys = set()
+    for p in plan["phases"]:
+        if p["id"].startswith("pred_"):
+            for b in p["records"]:
+                pred_keys.add(pred.key_of(b))
+    hits = len(new_keys & pred_keys)
+    save_json(
+        COVERAGE,
+        {
+            "baseline_total": len(base_keys),
+            "observed_total": len(obs_keys),
+            "new_runtime_creations": len(new_keys),
+            "predicted_pool": len(pred_keys),
+            "exact_hits": hits,
+            "hit_fraction": (hits / len(new_keys)) if new_keys else None,
+            "updated": datetime.now().isoformat(timespec="seconds"),
+        },
+    )
+
+
+def main() -> int:
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    game_dir, title = get_title_exe()
+
+    if "--preview" in sys.argv:
+        plan, plan_sha = load_or_build_plan(game_dir, force_rebuild="--rebuild" in sys.argv)
+        print(json.dumps({**plan["summary"], "plan_sha256": plan_sha}, ensure_ascii=False, indent=2))
+        return 0
+
+    console = "series-x"
+    for arg in sys.argv[1:]:
+        if arg in {"series-s", "series-x"}:
+            console = arg
+        elif not arg.startswith("-"):
+            raise ValueError(f"Console invalido: {arg}")
+
+    lock = LOCK.open("a+b")
+    try:
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        print("Outra compilacao v1.2.3 ja esta em andamento.")
+        return 2
+
+    try:
+        if game_running():
+            save_json(
+                STATE,
+                {
+                    "phase": "Aguardando o jogo fechar",
+                    "phase_index": 0,
+                    "phase_total": 7,
+                    "phase_title": "Preparando plano de compilacao",
+                    "done": 0,
+                    "total": 0,
+                    "published": 0,
+                    "blobs_total": 0,
+                    "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                    "updated": datetime.now().isoformat(timespec="seconds"),
+                },
+            )
+            while game_running():
+                time.sleep(10)
+
+        save_json(
+            STATE,
+            {
+                "phase": "Analisando evidencias e gerando fila",
+                "phase_index": 0,
+                "phase_total": 7,
+                "phase_title": "Carregando catalogos e padroes",
+                "done": 0,
+                "total": 0,
+                "published": 0,
+                "blobs_total": 0,
+                "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+
+        plan, plan_sha = load_or_build_plan(game_dir)
+        phases = plan["phases"]
+        total_items = sum(len(p["records"]) for p in phases)
+        phase_total = len(phases)
+
+        initial_check = {
+            "plan_sha256": plan_sha,
+            "phase_idx": 0,
+            "phase_done": 0,
+            "done": 0,
+            "published": 0,
+            "seconds": 0,
+        }
+        check = json.loads(CHECK.read_text(encoding="utf-8")) if CHECK.is_file() else initial_check
+        if check.get("plan_sha256") != plan_sha:
+            check = initial_check
+
+        prod_scope = find_prod_scope()
+        known_blobs = scan_blobs(prod_scope)
+        if not (EVIDENCE / "original.txt").exists() and known_blobs:
+            atomic(EVIDENCE / "original.txt", "\n".join(sorted(known_blobs)).encode("utf-8"))
+        elif (EVIDENCE / "original.txt").exists():
+            known_blobs |= {x.strip() for x in (EVIDENCE / "original.txt").read_text(encoding="utf-8").splitlines() if x.strip()}
+
+        # Ensure Phase 1 seed files are present before Phase 1 or Phase 2+
+        if not (PIPELINES / "created-shaders.bin").is_file() or not (PIPELINES / "created-pipelines.bin").is_file():
+            prepare_seed_catalog(plan)
+
+        started_iso = datetime.now().isoformat(timespec="seconds")
+
+        for p_idx in range(check["phase_idx"], phase_total):
+            phase = phases[p_idx]
+            records = phase["records"]
+            quad_keys = phase["quad_keys"]
+            p_len = len(records)
+
+            if p_len == 0:
+                check["phase_idx"] = p_idx + 1
+                check["phase_done"] = 0
+                save_json(CHECK, check)
+                continue
+
+            if phase["kind"] == "seed":
+                prepare_seed_catalog(plan)
+                start = 0
+                end = p_len
+                while game_running():
+                    save_json(
+                        STATE,
+                        {
+                            **check,
+                            "total": total_items,
+                            "phase": "Aguardando o jogo fechar",
+                            "phase_index": p_idx + 1,
+                            "phase_total": phase_total,
+                            "phase_id": phase["id"],
+                            "phase_title": phase["title"],
+                            "phase_done": 0,
+                            "phase_items": p_len,
+                            "batch_start": 0,
+                            "batch_end": end,
+                            "blobs_total": len(known_blobs),
+                            "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                            "started_at": started_iso,
+                            "updated": datetime.now().isoformat(timespec="seconds"),
+                        },
+                    )
+                    time.sleep(15)
+
+                began = time.monotonic()
+                for attempt in range(3):
+                    began = time.monotonic()
+                    last_scan = 0.0
+                    live_blobs = len(known_blobs)
+                    live_dxil = count_shader_dxils(SHADERS_CACHE)
+                    proc = launch_larp(title, console, PIPELINES)
+                    while proc.poll() is None:
+                        now_m = time.monotonic()
+                        if now_m - last_scan >= 6.0:
+                            prod_scope = prod_scope or find_prod_scope()
+                            live_blobs = count_blobs_fast(prod_scope)
+                            live_dxil = count_shader_dxils(SHADERS_CACHE)
+                            last_scan = now_m
+                        b_q, b_rem = parse_live_progress_from_log()
+                        save_json(
+                            STATE,
+                            {
+                                **check,
+                                "total": total_items,
+                                "phase": "Compilando",
+                                "phase_index": p_idx + 1,
+                                "phase_total": phase_total,
+                                "phase_id": phase["id"],
+                                "phase_title": phase["title"],
+                                "phase_done": 0,
+                                "phase_items": p_len,
+                                "batch_start": 0,
+                                "batch_end": end,
+                                "batch_queued": b_q,
+                                "batch_remaining": b_rem,
+                                "batch_seconds": round(now_m - began),
+                                "blobs_total": live_blobs,
+                                "shaders_dxil": live_dxil,
+                                "started_at": started_iso,
+                                "updated": datetime.now().isoformat(timespec="seconds"),
+                            },
+                        )
+                        time.sleep(3)
+                    try:
+                        log_stats = validate_log(phase["requires_stored_shaders"])
+                        break
+                    except RuntimeError:
+                        if attempt == 2:
+                            raise
+                        save_json(
+                            STATE,
+                            {
+                                **check,
+                                "total": total_items,
+                                "phase": "Repetindo lote",
+                                "phase_index": p_idx + 1,
+                                "phase_total": phase_total,
+                                "phase_id": phase["id"],
+                                "phase_title": phase["title"],
+                                "phase_done": 0,
+                                "phase_items": p_len,
+                                "batch_start": 0,
+                                "batch_end": end,
+                                "blobs_total": len(known_blobs),
+                                "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                                "updated": datetime.now().isoformat(timespec="seconds"),
+                            },
+                        )
+                        time.sleep(3)
+
+                prod_scope = find_prod_scope()
+                if prod_scope is None:
+                    raise RuntimeError("Pasta blobs-windows-*-plain nao foi criada apos Fase 1")
+                now_blobs = scan_blobs(prod_scope)
+                fresh = now_blobs - known_blobs
+                for rel in fresh:
+                    if not verify_blob((prod_scope / rel).read_bytes()):
+                        raise ValueError(f"Blob invalido: {rel}")
+                known_blobs |= fresh
+                atomic(EVIDENCE / "original.txt", "\n".join(sorted(known_blobs)).encode("utf-8"))
+
+                elapsed = round(time.monotonic() - began)
+                dxil_cnt = count_shader_dxils(SHADERS_CACHE)
+                with JOURNAL.open("a", encoding="utf-8") as j:
+                    j.write(
+                        json.dumps(
+                            {
+                                "phase": phase["id"],
+                                "start": 0,
+                                "end": end,
+                                "added_blobs": len(fresh),
+                                "blobs_total": len(known_blobs),
+                                "shaders_dxil": dxil_cnt,
+                                "seconds": elapsed,
+                                **log_stats,
+                            }
+                        )
+                        + "\n"
+                    )
+                check["phase_idx"] = p_idx + 1
+                check["phase_done"] = 0
+                check["done"] += end
+                check["published"] += len(fresh)
+                check["seconds"] += elapsed
+                save_json(CHECK, check)
+                continue
+
+            # Batch phases (Phases 2..7)
+            if prod_scope is None:
+                prod_scope = find_prod_scope()
+                if prod_scope is None:
+                    raise RuntimeError("Pasta blobs-windows-*-plain ausente antes das fases em lote")
+            BATCH.mkdir(parents=True, exist_ok=True)
+            batch_scope = BATCH / prod_scope.name
+            if not batch_scope.exists():
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(batch_scope), str(prod_scope)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            link_or_copy(PIPELINES / "created-shaders.bin", BATCH / "created-shaders.bin")
+            atomic(BATCH / "drawn-pipelines.txt", b"")
+
+            quad_set = set(quad_keys)
+            batch_size = int(phase.get("batch_size", 8192))
+
+            while check["phase_done"] < p_len:
+                start = check["phase_done"]
+                # First batch in Phase 2 is a fast 256-item smoke batch
+                step = 256 if (p_idx == 1 and start == 0) else batch_size
+                end = min(start + step, p_len)
+
+                while game_running():
+                    save_json(
+                        STATE,
+                        {
+                            **check,
+                            "total": total_items,
+                            "phase": "Aguardando o jogo fechar",
+                            "phase_index": p_idx + 1,
+                            "phase_total": phase_total,
+                            "phase_id": phase["id"],
+                            "phase_title": phase["title"],
+                            "phase_done": start,
+                            "phase_items": p_len,
+                            "batch_start": start,
+                            "batch_end": end,
+                            "blobs_total": len(known_blobs),
+                            "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                            "updated": datetime.now().isoformat(timespec="seconds"),
+                        },
+                    )
+                    time.sleep(15)
+
+                batch_records = records[start:end]
+                atomic(BATCH / "created-pipelines.bin", pred.frame_records(batch_records))
+                if quad_keys:
+                    if len(quad_keys) == p_len:
+                        batch_quads = quad_keys[start:end]
+                    else:
+                        batch_quads = [k for b in batch_records if (k := pred.key_of(b)) in quad_set]
+                    atomic(BATCH / "quad-pipelines.txt", ("\n".join(batch_quads) + "\n").encode("utf-8"))
+                else:
+                    atomic(BATCH / "quad-pipelines.txt", b"")
+
+                for attempt in range(3):
+                    began = time.monotonic()
+                    last_scan = 0.0
+                    live_blobs = len(known_blobs)
+                    live_dxil = count_shader_dxils(SHADERS_CACHE)
+                    proc = launch_larp(title, console, BATCH)
+                    while proc.poll() is None:
+                        now_m = time.monotonic()
+                        if now_m - last_scan >= 6.0:
+                            live_blobs = count_blobs_fast(prod_scope)
+                            live_dxil = count_shader_dxils(SHADERS_CACHE)
+                            last_scan = now_m
+                        b_q, b_rem = parse_live_progress_from_log()
+                        save_json(
+                            STATE,
+                            {
+                                **check,
+                                "total": total_items,
+                                "phase": "Compilando",
+                                "phase_index": p_idx + 1,
+                                "phase_total": phase_total,
+                                "phase_id": phase["id"],
+                                "phase_title": phase["title"],
+                                "phase_done": start,
+                                "phase_items": p_len,
+                                "batch_start": start,
+                                "batch_end": end,
+                                "batch_queued": b_q,
+                                "batch_remaining": b_rem,
+                                "batch_seconds": round(now_m - began),
+                                "blobs_total": live_blobs,
+                                "shaders_dxil": live_dxil,
+                                "updated": datetime.now().isoformat(timespec="seconds"),
+                            },
+                        )
+                        time.sleep(3)
+                    try:
+                        log_stats = validate_log(phase["requires_stored_shaders"])
+                        break
+                    except RuntimeError:
+                        if attempt == 2:
+                            raise
+                        save_json(
+                            STATE,
+                            {
+                                **check,
+                                "total": total_items,
+                                "phase": "Repetindo lote",
+                                "phase_index": p_idx + 1,
+                                "phase_total": phase_total,
+                                "phase_id": phase["id"],
+                                "phase_title": phase["title"],
+                                "phase_done": start,
+                                "phase_items": p_len,
+                                "batch_start": start,
+                                "batch_end": end,
+                                "blobs_total": len(known_blobs),
+                                "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                                "updated": datetime.now().isoformat(timespec="seconds"),
+                            },
+                        )
+                        time.sleep(3)
+
+                now_blobs = scan_blobs(prod_scope)
+                fresh = now_blobs - known_blobs
+                for rel in fresh:
+                    if not verify_blob((prod_scope / rel).read_bytes()):
+                        raise ValueError(f"Blob invalido: {rel}")
+                known_blobs |= fresh
+                atomic(EVIDENCE / "original.txt", "\n".join(sorted(known_blobs)).encode("utf-8"))
+
+                manifest = EVIDENCE / "published.txt"
+                published_set = (
+                    {x.strip() for x in manifest.read_text(encoding="utf-8").splitlines() if x.strip()}
+                    if manifest.is_file()
+                    else set()
+                )
+                published_set |= fresh
+                atomic(manifest, "\n".join(sorted(published_set)).encode("utf-8"))
+
+                elapsed = round(time.monotonic() - began)
+                dxil_cnt = count_shader_dxils(SHADERS_CACHE)
+                with JOURNAL.open("a", encoding="utf-8") as j:
+                    j.write(
+                        json.dumps(
+                            {
+                                "phase": phase["id"],
+                                "start": start,
+                                "end": end,
+                                "added_blobs": len(fresh),
+                                "blobs_total": len(known_blobs),
+                                "shaders_dxil": dxil_cnt,
+                                "seconds": elapsed,
+                                **log_stats,
+                            }
+                        )
+                        + "\n"
+                    )
+                check["phase_done"] = end
+                check["done"] += end - start
+                check["published"] = len(published_set)
+                check["seconds"] += elapsed
+                save_json(CHECK, check)
+
+            check["phase_idx"] = p_idx + 1
+            check["phase_done"] = 0
+            save_json(CHECK, check)
+
+        update_coverage(plan)
+        save_json(
+            STATE,
+            {
+                **check,
+                "total": total_items,
+                "phase": "Concluida",
+                "phase_index": phase_total,
+                "phase_total": phase_total,
+                "phase_id": "done",
+                "phase_title": "Todas as 7 fases concluidas",
+                "phase_done": 1,
+                "phase_items": 1,
+                "blobs_total": len(known_blobs),
+                "shaders_dxil": count_shader_dxils(SHADERS_CACHE),
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+        return 0
+    except Exception as exc:
+        prev = json.loads(STATE.read_text(encoding="utf-8")) if STATE.is_file() else {}
+        save_json(
+            STATE,
+            {
+                **prev,
+                "phase": "Interrompida",
+                "error": str(exc),
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
