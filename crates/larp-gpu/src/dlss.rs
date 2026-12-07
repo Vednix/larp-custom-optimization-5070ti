@@ -2083,8 +2083,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (result, reset)
             },
         );
-        // NGX left the list in a state of its own.
-        state.after_foreign(list);
+        // NGX left the list in a state of its own; defer fixed-function state
+        // restoration until after NIS sharpening (if enabled) so fixed state is
+        // emitted once and any title view heap bound by sharpen stays tracked.
+        state.foreign_host_lost(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
@@ -2115,6 +2117,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             once_failed("evaluating", result);
         }
+        state.restore_fixed_state(list);
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
