@@ -1684,3 +1684,52 @@ mod input_layout_tests {
         assert_eq!(inputs[slot_two + 1].offset, 24);
     }
 }
+
+#[cfg(test)]
+mod input_layout_tests {
+    use super::{input_layout, Input};
+
+    #[test]
+    fn groups_per_vertex_inputs_by_slot_and_preserves_order() {
+        let (inputs, ranges) = input_layout(vec![
+            Input {
+                slot: 2,
+                offset: 20,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 0,
+                offset: 0,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 8,
+                format: 1,
+                per_instance: true,
+            },
+            Input {
+                slot: 2,
+                offset: 24,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 12,
+                format: 1,
+                per_instance: false,
+            },
+        ]);
+
+        assert_eq!(ranges[0], (0, 1));
+        assert_eq!(ranges[1], (1, 2));
+        assert_eq!(ranges[2], (2, 4));
+        assert_eq!(ranges[3], (4, 4));
+        let slot_two = usize::from(ranges[2].0);
+        assert_eq!(inputs[slot_two].offset, 20);
+        assert_eq!(inputs[slot_two + 1].offset, 24);
+    }
+}
