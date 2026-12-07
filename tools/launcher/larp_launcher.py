@@ -27,10 +27,9 @@ def resolve_root() -> Path:
         if cand.is_dir():
             return cand
     p = Path(__file__).resolve()
-    # Installed under <Root>\tools\launcher\larp_launcher.py
-    cand2 = p.parents[2]
-    if (cand2 / "bin" / "larp.exe").is_file() or (cand2 / "options.ini").is_file():
-        return cand2
+    for base in (p.parent, p.parents[1], p.parents[2] if len(p.parents) > 2 else p.parent):
+        if (base / "bin" / "larp.exe").is_file() or (base / "options.ini").is_file():
+            return base
     return Path.cwd()
 
 
@@ -439,9 +438,19 @@ class LauncherApp:
         GAME_DIR_TXT.write_text(chosen + "\n", encoding="ascii")
         self.refresh_env_labels()
 
+    def find_file(self, *rel_candidates: tuple[str, ...]) -> Path | None:
+        for parts in rel_candidates:
+            p = ROOT.joinpath(*parts)
+            if p.is_file():
+                return p
+        return None
+
     def fix_nvidia_admin(self) -> None:
-        cmd = ROOT / "Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd"
-        if cmd.is_file():
+        cmd = self.find_file(
+            ("Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd",),
+            ("tools", "launcher", "Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd"),
+        )
+        if cmd:
             subprocess.Popen(["cmd", "/c", "start", "", str(cmd)], cwd=ROOT)
             self.win.after(4000, lambda: threading.Thread(target=self.check_nvidia_async, daemon=True).start())
 
@@ -454,9 +463,13 @@ class LauncherApp:
             if comp or game:
                 messagebox.showwarning(self.t("title"), self.t("busy_warn"))
                 return
-        p = ROOT / name
-        if p.is_file():
-            subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
+        p = self.find_file(
+            (name,),
+            ("tools", "launcher", name),
+            ("tools", "save-manager", name),
+        )
+        if p:
+            subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=p.parent)
 
     def launch_game(self, series_s: bool) -> None:
         comp, game = compiler_or_game_running()
@@ -469,8 +482,11 @@ class LauncherApp:
             subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
 
     def open_progress_window(self) -> None:
-        prog = ROOT / "show_v123_progress.py"
-        if prog.is_file():
+        prog = self.find_file(
+            ("show_v123_progress.py",),
+            ("tools", "pso-precompiler", "show_v123_progress.py"),
+        )
+        if prog:
             pyw = Path(sys.executable).with_name("pythonw.exe")
             runner = str(pyw if pyw.is_file() else sys.executable)
             subprocess.Popen([runner, str(prog)], cwd=ROOT)
@@ -515,7 +531,7 @@ class LauncherApp:
                 b_start = int(info.get("batch_start", 0))
                 b_end = int(info.get("batch_end", 0))
                 b_span = max(0, b_end - b_start)
-                if p_idx <= 1 and q_tot > 0 and rem is not None:
+                if q_tot > 0 and rem is not None and b_span > 0:
                     done_eff = done + int(b_span * max(0, q_tot - int(rem)) / q_tot)
                 else:
                     done_eff = done
