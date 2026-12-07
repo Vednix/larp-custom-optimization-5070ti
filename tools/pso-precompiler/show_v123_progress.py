@@ -254,8 +254,11 @@ def refresh() -> None:
         t_txt += f"  •  Estimativa restante: ~{est_rem:.0f} min"
     lbl_timer.config(text=t_txt)
 
-    if phase in {"Concluida", "Interrompida"}:
-        msg = info.get("error") or f"Compilacao concluida! {fmt(blobs_total)} blobs no cache e {fmt(shaders_dxil)} shaders DXIL."
+    if phase in {"Concluida", "Interrompida", "Pausada"}:
+        if phase == "Pausada":
+            msg = f"Compilacao pausada com seguranca ({fmt(done)} / {fmt(total)} itens, {fmt(blobs_total)} blobs). Use o Launcher ou Compile-All-1241.cmd para retomar."
+        else:
+            msg = info.get("error") or f"Compilacao concluida! {fmt(blobs_total)} blobs no cache e {fmt(shaders_dxil)} shaders DXIL."
         lbl_live.config(text=msg)
         if not notified_terminal:
             notified_terminal = True

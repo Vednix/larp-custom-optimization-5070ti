@@ -27,12 +27,12 @@
 
 Você **não precisa saber usar terminal ou IA** para usar este projeto:
 1. Instale **Python 3.10+** (marque *"Add Python to PATH"*).
-2. Abra **`Larp-Launcher.cmd`** com dois cliques na pasta raiz (ou clique em **English / Português** no topo da janela).
+2. Abra **`Larp-Launcher.cmd`** com dois cliques na pasta raiz: ele detecta **automaticamente o idioma do Windows** (`Português (BR)`, `English`, `Español`, expansível via `locales\*.json` com fallback em inglês) e exibe lote recomendado pela RAM, tooltips e botão **`? Ajuda / FAQ`**.
 3. Na janela gráfica escura:
-   - **Passo 1:** Clique em **"Selecionar pasta..."** e escolha a pasta do jogo (onde fica `game_scarlett_master.exe` e `shaders.rpf`).
-   - **Passo 2:** Se aparecer aviso em laranja na linha da NVIDIA, clique em **"Corrigir Limite 4 GB + Heap (Admin)"**. Se `blake3` estiver ausente, clique em **"Instalar blake3 (pip)"**.
-   - **Passo 3:** Clique em **"Pré-Compilar Tudo (10 Fases)"** e acompanhe na barra de progresso (ao terminar, o selo `warm-manifest-v1.bin` é gravado automaticamente).
-   - **Passo 4:** Configure **Resolução** (`720p`–`4K` ou Ultrawide `21:9`/`32:9`, aplicada no próximo início), **Preset de Ray Tracing** (`RT Off / Mínimo`, `Otimizado`, `Padrão Console` ou `Ultra` — disponível tanto para **Series X** quanto **Series S**), **Upscaler**, **Frame Gen** e **FPS** (`30`/`40`/`60`), e clique em **Jogar — Xbox Series X** ou **Series S**. Use a Seção 4 para **Exportar / Importar `.zip` em 1 clique**.
+   - **Passo 1:** Clique em **"Selecionar pasta..."** e escolha a pasta do jogo (`game_scarlett_master.exe` + `shaders.rpf`).
+   - **Passo 2:** Se houver aviso na NVIDIA, clique em **"Corrigir Limite 4 GB + Heap (Admin)"**. Se `blake3` estiver ausente (usado para calcular IDs de shaders e validar `.blobs`), clique em **"Instalar blake3 (pip)"**.
+   - **Passo 3:** Escolha o **Tamanho do Lote** (ou deixe `Auto` — `65.536` para `64 GB` RAM) e clique em **"Pré-Compilar Tudo (10 Fases)"**. Você pode **Pausar / Retomar**, **Recomeçar**, **Verificar Cache & Shaders** ou **Reparar Faltantes** a qualquer momento, e fechar a janela oferece a opção de deixar compilando em segundo plano.
+   - **Passo 4:** Configure **Resolução** (`720p`–`4K` ou Ultrawide `21:9`/`32:9`, aplicada no próximo início), **Preset de Ray Tracing** (`RT Off / Mínimo`, `Otimizado`, `Padrão Console` ou `Ultra` — disponível tanto para **Series X** quanto **Series S**), **Upscaler**, **Frame Gen** e **FPS** (`30`/`40`/`60`), e clique em **Jogar — Xbox Series X** ou **Series S** (inicia sem abrir janela preta vazia e traz botão **Console / Log** integrado). Use a Seção 4 para **Exportar / Importar `.zip` em 1 clique**.
 
 ---
 
@@ -95,17 +95,18 @@ Os scripts estão em [`tools/pso-precompiler/`](tools/pso-precompiler/).
 | **Final** | `seal_warm_manifest` | Passada `LARP_PRELOAD=1` com o mesmo ambiente de `launch.ps1` para selar `warm-manifest-v1.bin` | — | — |
 
 ### Comandos
-- **`Compile-All-1241.cmd`** (ou `python run_v123_compiler.py series-x --exe bin\larp.exe`) — compila todas as 10 fases + sela o manifest e abre a janela de progresso automaticamente.
+- **`Compile-All-1241.cmd`** (ou `python run_v123_compiler.py series-x --exe bin\larp.exe --batch-size auto`) — compila todas as 10 fases + sela o manifest.
 - **`Compile-Unseen.cmd`** (ou `python run_v123_compiler.py --unseen-only series-x`) — compila apenas Fases 8–10.
-- Flags opcionais: `--preview`, `--rebuild`, `--phases fase1,fase2`, `--exe <caminho>`, `--no-ui`. Interrupções salvam progresso em `pattern-evidence\checkpoint.json` (retoma do último lote).
+- **Verificação e Reparo:** `--verify` (checagem rápida de cabeçalhos `.dxil`/`.blob`, deletados e `warm-manifest-v1.bin`), `--verify-hash` (checagem BLAKE3 completa dos `.blobs`), `--repair` (remove corrompidos, pula intactos a ~60 mil/s e recompila SOMENTE os faltantes).
+- **Lotes por RAM & Controle:** `--batch-size <auto|4096|8192|16384|32768|65536|max>` (`4k` ≤ 16 GB, `16k` ≤ 32 GB, `32k` ≤ 48 GB, `64k` ≥ 64 GB), `--reset-progress`, `--wipe-cache`, `--preview`, `--rebuild`, `--phases fase1,fase2`, `--exe <caminho>`, `--no-ui`. Checkpoints em `pattern-evidence\checkpoint.json` permitem **Pausar/Retomar** sem perder o progresso.
 
 ### Posso usar este pré-compilador e launcher com o LARP original (stock `v1.2.4`)?
-**Sim**, com duas regras importantes:
+**Sim** — inclusive o fatiamento em lotes (`pattern-batch`), pois `LARP_PRELOAD=1` e `LARP_PIPELINE_CACHE_DIR` já existem no LARP oficial:
 
 | Recurso / Ferramenta | LARP Original (Stock `v1.2.4`) | Edição Modificada `v1.2.4.1` | Observação |
 |---|---|---|---|
-| **Pré-Compilador 10 Fases (`run_v123_compiler.py`)** | **Funciona 100%** | **Funciona 100%** | Lê `bin\launch.ps1` automaticamente para selar `warm-manifest-v1.bin` com o mesmo perfil do seu `larp.exe`. |
-| **Launcher Gráfico (`Larp-Launcher.cmd`)** | **Funciona 100%** | **Funciona 100%** | Resolução, presets de RT (`SX` & `SS`), Upscaler, FG, FPS, progresso e Save Manager gravam nos INIs oficiais. |
+| **Pré-Compilador 10 Fases (`run_v123_compiler.py`) + Lotes** | **Funciona 100%** | **Funciona 100%** | Usa `LARP_PRELOAD=1` + `LARP_PIPELINE_CACHE_DIR` oficiais e lê `bin\launch.ps1` para selar `warm-manifest-v1.bin` igual ao gameplay. |
+| **Launcher Gráfico (`Larp-Launcher.cmd`)** | **Funciona 100%** | **Funciona 100%** | Idiomas (`PT-BR`/`EN`/`ES` + `locales\*.json`), lotes por RAM, Verificar/Reparar, Resolução, RT (`SX` & `SS`), Upscaler, FG, FPS e Console. |
 | **Gerenciador de Saves (`Manage-Saves.cmd`)** | **Funciona 100%** | **Funciona 100%** | Backups, slots e transferência portátil `.zip` usam `data\7952987A\`, `options.ini` e `controls.ini` padrão. |
 | **Heap NVIDIA 2 GB (`nv-profile --mb 2048`)** | **Funciona 100%** | **Funciona 100%** | Comando já existente no LARP oficial. |
 | **Cache Ilimitado NVIDIA (`--cache-unlimited`)** | Ajustar manual no Painel NVIDIA / App | **Automático via CLI/Admin** | O binário stock não tem a flag `0x00AC8497`; o launcher detecta o binário stock e avisa para deixar *Cache de Shader = Ilimitado* no Painel NVIDIA. |
@@ -154,7 +155,7 @@ Use **`Manage-Saves.cmd`** (menu interativo), a Seção 4 do **`Larp-Launcher.cm
 | **`v1.2.0` (Sessão Longa + Teste V1)** | **`7,04 h`** (`2` sessões, incl. `6,96 h`) | `8.576` orgânicos + `19.064` doador | `60.620` orgânicos + teste `1.801` Mesh+Pixel (`57.367` blobs) | Confirmou espera fria de `1.175,3 s` sem manifest e o teto da descoberta orgânica diante do acervo estático de `shaders.rpf`. |
 | **`v1.2.3` (Pré-Compilador 7 Fases)** | Baseline offline (`0 h` extra) | **`25.893`** (**`+6.829`** extraídos de `shaders.rpf` `SGD5`) | **`199.725`** na fila → **`160.496` `.blob`s** (`11,20 GiB`) + **`29.983` DXILs** (`1,25 GiB`) | Baseline limpo sem VM: **`3.570 s` (`59m 30s`)**; atingiu **100%** dos shaders DXBC `SGD5` não-geometry presentes no disco do jogo. |
 | **`v1.2.3.1` (Patches + Auditoria em Jogo)** | **`3,26 h`** (`6` sessões, SX & SS) | `25.893` (zero misses) | **`88.805`** base → `89.382` live (`+564` PSOs em gameplay) | **`564 / 564` (`100,0%`)** de acerto `.blob` em jogo (`created_in_play_compiled = 0`, `shader_cache_misses = 0`); menu pronto em **`16,4 – 18,1 s`** (`82.358 – 83.056` pulados via `warm-manifest-v1.bin`); revelou gargalo `D3DSCache` 4 GB (`2.293,0 ms`). |
-| **`v1.2.4.1` (Edição Atual — 10 Fases)** | Base acumulada **`12,37 h`** | **`25.893`** (tradutor wave32 +27% rápido) | **`228.467`** itens (**`+28.742`** inéditos Fases 8–10 via `PS09` `99,92%`) | Soma Fases 8–10 (`PS09` `25.450 / 25.471` + `SGD5` `fx_hash`/assinaturas), `--cache-unlimited`, `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, Launcher GUI e Save Manager. *(Números finais desta compilação serão inseridos ao término.)* |
+| **`v1.2.4.1` (Edição Atual — 10 Fases)** | Base acumulada **`12,37 h`** | **`25.893`** → **`30.032` DXILs** (`1,251 GiB`) | **`228.467`** itens → **`166.557` `.blob`s** (`11,59 GiB`, **`+28.742`** inéditos Fases 8–10) | Verificado saudável (`0` corrompidos); `warm-manifest-v1.bin` selado (**`94.492` entradas**, `2,88 MiB`); `D3DSCache` subiu `23,217 → 25,645 GiB` (`+2,428 GiB`); `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, `--cache-unlimited`, Launcher e Save Manager. |
 
 ### Comparação Series S vs Series X (`v1.2.3.1`, Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x)
 | Modo | Draws / frame (mediana / máx) | `prep` CPU (mediana / máx) | FPS base (mediana) | Uso GPU (mediana) | VRAM pico |
@@ -162,6 +163,8 @@ Use **`Manage-Saves.cmd`** (menu interativo), a Seção 4 do **`Larp-Launcher.cm
 | **Xbox Series S** | `1.624` / `4.842` (até `11.320`) | `4,0–7,0 ms` / `18,5 ms` | **`28,1 – 29,0 FPS`** *(cap 30)* | `47% – 66%` | `7,46 GB` |
 | **Xbox Series X** | `5.676 – 6.108` / `14.624` | `7,3–8,9 ms` / `37,0 ms` | **`22,4 – 24,8 FPS`** | `63%` *(folga por gargalo CPU)* | `10,84 GB` |
 
-### Escopo atualizado da `v1.2.4.1` (10 Fases)
-- **Catálogo unificado:** `228.467` itens (`4.404` chaves em `drawn-pipelines.txt`, `603` chaves em `quad-pipelines.txt`, `25.893` containers DXBC).
-- *Nota metodológica:* durante o início da Fase 1 da primeira compilação da `v1.2.4.1`, uma VM rodava em paralelo no host; portanto, o tempo de relógio dessa compilação inicial não deve ser comparado diretamente com o baseline limpo de `59m 30s` (`3.570 s`).
+### Resultados Finais Verificados da `v1.2.4.1` (10 Fases)
+- **Plano unificado concluído:** **`228.467 / 228.467`** itens (`4.404` chaves em `drawn-pipelines.txt`, `603` iniciais / `2.406` finais em `quad-pipelines.txt`, `25.893` containers DXBC em `created-shaders.bin`, `92.095` registros em `created-pipelines.bin`).
+- **Artefatos gerados e validados (`--verify`):** **`166.557` `.blob`s** (`11,59 GiB`, `0` corrompidos, `0` ausentes) + **`30.032` shaders DXIL** (`1,251 GiB`, `0` corrompidos) + **`warm-manifest-v1.bin`** (`94.492` entradas, `3.023.784` bytes).
+- **Cache nativo do driver Windows (`%LOCALAPPDATA%\D3DSCache\`):** subiu de `23,217 GiB` para **`25,645 GiB`** (`+2,428 GiB` compilados para `1.2.4.1\bin\larp.exe`).
+- *Nota metodológica:* o tempo ativo de processamento dos lotes foi **`3.450 s` (`57m 30s`)**, porém durante o início da Fase 1 havia uma VM rodando em paralelo no host; portanto, esse tempo de relógio não deve ser usado como benchmark limpo de velocidade frente aos `3.570 s` da `v1.2.3`.

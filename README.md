@@ -27,12 +27,12 @@
 
 You **do not need CLI knowledge or an AI assistant** to configure, precompile, back up saves, or play:
 1. Install **Python 3.10+** on Windows (*"Add Python to PATH"* enabled).
-2. Double-click **`Larp-Launcher.cmd`** in the package root (switch between **English / Português** in the top-right corner at any time).
+2. Double-click **`Larp-Launcher.cmd`** in the package root. It **auto-detects your OS language** (`English`, `Português (BR)`, `Español`, extensible via `locales\*.json` with English fallback) and shows RAM-based batch recommendations + hover tooltips + `? FAQ`.
 3. In the dark-mode GUI:
    - **Step 1:** Click **"Browse..."** and select your game folder (`game_scarlett_master.exe` + `shaders.rpf`).
-   - **Step 2:** If the NVIDIA row shows a warning, click **"Fix 4 GB Cap + 2 GB Heap (Admin)"**. If `blake3` is flagged missing, click **"Install blake3 (pip)"**.
-   - **Step 3:** Click **"Precompile All (10 Phases)"**. The detailed progress window opens automatically and seals `warm-manifest-v1.bin` when finished.
-   - **Step 4:** Configure **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next game start), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — available for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S**. Use Section 4 for **1-click Export / Import `.zip`** save transfers.
+   - **Step 2:** If NVIDIA warns about the 4 GB cap, click **"Fix 4 GB Cap + 2 GB Heap (Admin)"**. If `blake3` is missing (used to compute LARP's shader IDs & verify `.blob` integrity), click **"Install blake3 (pip)"**.
+   - **Step 3:** Choose your RAM-matched **Batch Size** (or leave `Auto` — `65,536` on `64 GB` RAM) and click **"Precompile All (10 Phases)"**. You can **Pause / Resume**, **Start Over**, **Verify Cache & Shaders**, or **Repair Missing Only** at any time, and closing the Launcher gives the option to keep precompiling cleanly in the background.
+   - **Step 4:** Configure **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next game start), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — available for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S** (runs cleanly without stray blank terminals and includes a live **Console / Log** viewer). Use Section 4 for **1-click Export / Import `.zip`** save transfers.
 
 ---
 
@@ -94,17 +94,18 @@ Scripts live under [`tools/pso-precompiler/`](tools/pso-precompiler/).
 | **Seal** | `seal_warm_manifest` | Final `LARP_PRELOAD=1` pass using `launch.ps1`'s exact env to seal `warm-manifest-v1.bin` | — | — |
 
 ### Commands
-- **`Compile-All-1241.cmd`** (or `python run_v123_compiler.py series-x --exe bin\larp.exe`) — runs all 10 phases + warm-manifest seal and auto-opens the live progress window.
+- **`Compile-All-1241.cmd`** (or `python run_v123_compiler.py series-x --exe bin\larp.exe --batch-size auto`) — runs all 10 phases + warm-manifest seal.
 - **`Compile-Unseen.cmd`** (or `python run_v123_compiler.py --unseen-only series-x`) — compiles Phases 8–10 only.
-- CLI flags: `--preview`, `--rebuild`, `--phases p1,p2`, `--exe <path>`, `--no-ui`. Checkpoints save after every batch in `pattern-evidence\checkpoint.json` for safe resume.
+- **Integrity & Repair:** `--verify` (fast header scan of `.dxil`, `.blob`, deleted files, `warm-manifest-v1.bin`), `--verify-hash` (full BLAKE3 `.blob` verification), `--repair` (purges corrupt entries, skips valid `.blobs` at ~60k/s, rebuilds ONLY missing shaders/PSOs).
+- **RAM-Aware Batching & Control:** `--batch-size <auto|4096|8192|16384|32768|65536|max>` (auto recommends `4k` ≤ 16 GB, `16k` ≤ 32 GB, `32k` ≤ 48 GB, `64k` ≥ 64 GB), `--reset-progress`, `--wipe-cache`, `--preview`, `--rebuild`, `--phases p1,p2`, `--exe <path>`, `--no-ui`. Checkpoints save after every batch in `pattern-evidence\checkpoint.json` (or pause cleanly with `stop.request` / Launcher **Pause**).
 
 ### Using This Precompiler & Launcher with Original (Stock) LARP vs `v1.2.4.1`
-Can a user run these tools with **official unmodified LARP (`v1.2.4` / `v1.2.3`)**? **Yes**, with two rules:
+Can a user run these tools with **official unmodified LARP (`v1.2.4` / `v1.2.3`)**? **Yes** — including isolated `pattern-batch` slicing (because `LARP_PRELOAD=1` and `LARP_PIPELINE_CACHE_DIR` are built into upstream LARP):
 
 | Feature / Tool | Stock Official LARP (`v1.2.4`) | Modified `v1.2.4.1` (This Fork) | Notes |
 |---|---|---|---|
-| **10-Phase Precompiler (`run_v123_compiler.py`)** | **Works 100%** | **Works 100%** | Auto-reads `bin\launch.ps1` so `warm-manifest-v1.bin` matches your exact `larp.exe` and launch switches. |
-| **GUI Launcher (`Larp-Launcher.cmd`)** | **Works 100%** | **Works 100%** | Resolution, RT presets (`Series X` & `S`), Upscaler, FG, FPS, progress & Save Manager all write standard INI files. |
+| **10-Phase Precompiler (`run_v123_compiler.py`) + Batching** | **Works 100%** | **Works 100%** | Uses upstream `LARP_PRELOAD=1` + `LARP_PIPELINE_CACHE_DIR` and auto-reads `bin\launch.ps1` to match your exact `larp.exe` and `warm-manifest-v1.bin`. |
+| **GUI Launcher (`Larp-Launcher.cmd`)** | **Works 100%** | **Works 100%** | Multilingual (`EN`/`PT-BR`/`ES` + `locales/*.json`), RAM batch size, Verify/Repair, Resolution, RT presets (`SX` & `S`), Upscaler, FG, FPS & Console. |
 | **Save & Config Manager (`Manage-Saves.cmd`)** | **Works 100%** | **Works 100%** | Local backups, slots, and cross-PC `.zip` transfers use standard `data\7952987A\`, `options.ini`, `controls.ini`. |
 | **NVIDIA 2 GB Shader Heap (`nv-profile --mb 2048`)** | **Works 100%** | **Works 100%** | Built into upstream LARP. |
 | **NVIDIA Unlimited Cache (`--cache-unlimited`)** | Manual in NVIDIA Control Panel / App | **1-Click Admin CLI** | Stock `larp.exe` lacks `0x00AC8497` NvAPI support; Launcher detects stock builds and reminds you to set *Shader Cache Size = Unlimited* manually. |
@@ -152,7 +153,7 @@ Run **`Manage-Saves.cmd`** (interactive menu) or [`tools/save-manager/manage_sav
 | **`v1.2.0` (Endurance + Co-occurrence V1)** | **`7.04 h`** (`2` sessions, incl. `6.96 h` run) | `8,576` organic + `19,064` donor | `60,620` organic + `1,801` Mesh+Pixel test (`57,367` blobs) | Measured `1,175.3 s` cold compile without warm-manifest and confirmed organic discovery plateaus far below the static `shaders.rpf` shader pool. |
 | **`v1.2.3` (7-Phase Offline Precompiler)** | Offline baseline (`0 h` extra play) | **`25,893`** (**`+6,829`** extracted from `shaders.rpf` `SGD5`) | **`199,725`** queued → **`160,496` `.blob`s** (`11.20 GiB`) + **`29,983` DXILs** (`1.25 GiB`) | Clean non-VM compile baseline: **`3,570 s` (`59m 30s`)**; reached **100%** of extractable non-geometry-shader `SGD5` DXBC containers. |
 | **`v1.2.3.1` (Custom Patches + Play Audit)** | **`3.26 h`** (`6` sessions, SX & SS) | `25,893` seeded (`0` misses) | **`88,805`** base → `89,382` live (`+564` gameplay PSOs tracked) | **`564 / 564` (`100.0%`)** `.blob` hit rate in play (`created_in_play_compiled = 0`, `shader_cache_misses = 0`); warm menu ready in **`16.4 – 18.1 s`** (`82,358 – 83,056` skipped via `warm-manifest-v1.bin`); exposed per-exe `D3DSCache` + NVIDIA 4 GB cap (`2,293.0 ms` max driver stall). |
-| **`v1.2.4.1` (This 10-Phase Edition)** | Cumulative **`12.37 h`** seed + ongoing | **`25,893`** (+27% faster wave32 translator) | **`228,467`** items (**`+28,742`** unseen Phases 8–10 via `PS09` `99.92%`) | Adds `PS09` (`25,450 / 25,471`) + `SGD5` `fx_hash`/signature matching (`Phases 8–10`), NVIDIA `--cache-unlimited`, `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, GUI Launcher & Save Manager. *(Final artifact counts will be updated once ongoing compile finishes.)* |
+| **`v1.2.4.1` (This 10-Phase Edition)** | Cumulative **`12.37 h`** seed | **`25,893`** → **`30,032` DXILs** (`1.251 GiB`) | **`228,467`** items → **`166,557` `.blob`s** (`11.59 GiB`, **`+28,742`** unseen Phases 8–10) | Verified healthy (`0` corrupt); `warm-manifest-v1.bin` sealed (**`94,492` entries**, `2.88 MiB`); `D3DSCache` grew `23.217 → 25.645 GiB` (`+2.428 GiB`); `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, `--cache-unlimited`, Launcher & Save Manager. |
 
 ### Real Gameplay Coverage Validation (`v1.2.3.1`, 3.26 hours across Series X & Series S)
 - **Runtime pipeline blob cache hit rate:** **`564 / 564` (`100.0%`)** of new PSOs encountered in play were already precompiled as `.blob`s on disk (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
@@ -166,6 +167,8 @@ Run **`Manage-Saves.cmd`** (interactive menu) or [`tools/save-manager/manage_sav
 - **Total compiled items:** `199,725` in **`3,570 s` (`59m 30s`)**
 - **Generated artifacts:** `160,496` `.blob`s (`11.20 GiB`) + `29,983` DXIL shaders (`1.25 GiB`)
 
-### Updated `v1.2.4.1` Scope (10 Phases)
-- **Unified plan:** `228,467` items (`4,404` `drawn-pipelines.txt` keys, `603` `quad-pipelines.txt` keys, `25,893` DXBC containers).
-- *Benchmark methodology note:* during early Phase 1 of the initial `v1.2.4.1` compilation run, a concurrent VM was active on the host, so that run's wall-clock duration should not be used as a clean compilation-speed benchmark.
+### Verified `v1.2.4.1` 10-Phase Results
+- **Unified plan completed:** **`228,467 / 228,467`** items (`4,404` `drawn-pipelines.txt` keys, `603` initial / `2,406` merged `quad-pipelines.txt` keys, `25,893` DXBC containers in `created-shaders.bin`, `92,095` `created-pipelines.bin` records).
+- **Generated & verified artifacts (`--verify`):** **`166,557` `.blob`s** (`11.59 GiB`, `0` corrupt, `0` missing) + **`30,032` DXIL shaders** (`1.251 GiB`, `0` corrupt) + **`warm-manifest-v1.bin`** (`94,492` entries, `3,023,784` bytes).
+- **Windows driver cache (`%LOCALAPPDATA%\D3DSCache\`):** grew from `23.217 GiB` to **`25.645 GiB`** (`+2.428 GiB` compiled specifically for `1.2.4.1\bin\larp.exe`).
+- *Benchmark methodology note:* active batch runtime was `3,450 s` (`57m 30s`), however a concurrent VM was active on the host during early Phase 1, so that run's wall-clock duration should not be used as a clean speed benchmark vs the `3,570 s` `v1.2.3` baseline.

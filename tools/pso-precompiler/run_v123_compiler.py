@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import pickle
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -32,6 +34,7 @@ BASELINE = EVIDENCE / "before.bin"
 PLAN_JSON = EVIDENCE / "plan.json"
 PLAN_CACHE = EVIDENCE / "plan_cache.pkl"
 LOCK = EVIDENCE / "worker.lock"
+STOP_REQ = EVIDENCE / "stop.request"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -164,6 +167,195 @@ def verify_blob(data: bytes) -> bool:
         and int.from_bytes(data[8:16], "little") == len(data) - 32
         and blake3(data[32:]).digest()[:16] == data[16:32]
     )
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("sullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def detect_total_ram_gb() -> float:
+    """Return physical system RAM in GiB using Win32 GlobalMemoryStatusEx (fallback 16.0)."""
+    try:
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) and st.ullTotalPhys > 0:
+            return round(st.ullTotalPhys / (1 << 30), 2)
+    except Exception:
+        pass
+    return 16.0
+
+
+def recommend_batch_size(ram_gb: float) -> int:
+    """Recommend safe non-quad batch size from physical RAM (16 GB->4k, 32 GB->16k, 48 GB->32k, 64+ GB->64k)."""
+    if ram_gb <= 16.5:
+        return 4096
+    if ram_gb <= 32.5:
+        return 16384
+    if ram_gb <= 48.5:
+        return 32768
+    return 65536
+
+
+def _count_framed_fast(path: Path, magic: bytes) -> int:
+    if not path.is_file():
+        return 0
+    count = 0
+    try:
+        with path.open("rb") as f:
+            if f.read(8) != magic:
+                return 0
+            while hdr := f.read(4):
+                if len(hdr) != 4:
+                    break
+                (sz,) = struct.unpack("<I", hdr)
+                if sz <= 0 or sz > (64 << 20):
+                    break
+                f.seek(sz, 1)
+                count += 1
+    except OSError:
+        pass
+    return count
+
+
+def verify_cache_integrity(game_dir: Path | None = None, full_hash: bool = False, delete_corrupt: bool = False) -> dict:
+    """Inspect .dxil shaders, .blob pipeline cache, warm-manifest-v1.bin, and catalogs."""
+    valid_dxils = 0
+    corrupt_dxils = 0
+    dxil_bytes = 0
+    if SHADERS_CACHE.is_dir():
+        with os.scandir(SHADERS_CACHE) as top:
+            for d in top:
+                if not d.is_dir():
+                    continue
+                with os.scandir(d.path) as sub:
+                    for f in sub:
+                        if not f.is_file():
+                            continue
+                        if f.name.endswith(".tmp"):
+                            continue
+                        try:
+                            st_size = f.stat().st_size
+                            with open(f.path, "rb") as fp:
+                                hdr = fp.read(16)
+                            ok_sh = st_size >= 32 and (
+                                hdr[:4] == b"DXBC" or (hdr[:4] == b"VSH1" and hdr[12:16] == b"DXBC")
+                            )
+                            if ok_sh:
+                                valid_dxils += 1
+                                dxil_bytes += st_size
+                            else:
+                                corrupt_dxils += 1
+                                if delete_corrupt:
+                                    os.unlink(f.path)
+                        except OSError:
+                            corrupt_dxils += 1
+
+    prod_scope = find_prod_scope()
+    valid_blob_names: set[str] = set()
+    corrupt_blobs = 0
+    blob_bytes = 0
+    if prod_scope is not None and prod_scope.is_dir():
+        with os.scandir(prod_scope) as top:
+            for d in top:
+                if not d.is_dir() or len(d.name) != 2:
+                    continue
+                with os.scandir(d.path) as sub:
+                    for f in sub:
+                        if not f.is_file() or f.name.endswith(".tmp"):
+                            continue
+                        rel = f"{d.name}/{f.name}"
+                        try:
+                            st_size = f.stat().st_size
+                            if full_hash:
+                                data = Path(f.path).read_bytes()
+                                ok = verify_blob(data)
+                            else:
+                                with open(f.path, "rb") as fp:
+                                    hdr = fp.read(32)
+                                ok = (
+                                    len(hdr) == 32
+                                    and hdr[:8] == b"VICBLOB1"
+                                    and st_size >= 33
+                                    and int.from_bytes(hdr[8:16], "little") == st_size - 32
+                                )
+                            if ok:
+                                valid_blob_names.add(rel)
+                                blob_bytes += st_size
+                            else:
+                                corrupt_blobs += 1
+                                if delete_corrupt:
+                                    os.unlink(f.path)
+                        except OSError:
+                            corrupt_blobs += 1
+
+    recorded: set[str] = set()
+    for txt_path in (EVIDENCE / "original.txt", EVIDENCE / "published.txt"):
+        if txt_path.is_file():
+            try:
+                recorded |= {x.strip() for x in txt_path.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()}
+            except OSError:
+                pass
+    missing_deleted = len(recorded - valid_blob_names) if recorded else 0
+
+    wm_path = (prod_scope / "warm-manifest-v1.bin") if prod_scope else None
+    wm_exists = bool(wm_path and wm_path.is_file())
+    wm_size = wm_path.stat().st_size if wm_exists else 0
+    wm_entries = 0
+    if wm_exists and wm_size >= 40:
+        try:
+            with wm_path.open("rb") as wf:
+                if wf.read(8) == b"VICMAN01":
+                    wm_entries = (wm_size - 40) // 32
+        except OSError:
+            pass
+
+    created_shaders_count = _count_framed_fast(PIPELINES / "created-shaders.bin", pred.TAG_SHADERS)
+    created_pipelines_count = _count_framed_fast(PIPELINES / "created-pipelines.bin", pred.TAG_PSOS)
+    drawn_lines = len((PIPELINES / "drawn-pipelines.txt").read_text(encoding="utf-8", errors="ignore").splitlines()) if (PIPELINES / "drawn-pipelines.txt").is_file() else 0
+    quad_lines = len((PIPELINES / "quad-pipelines.txt").read_text(encoding="utf-8", errors="ignore").splitlines()) if (PIPELINES / "quad-pipelines.txt").is_file() else 0
+    shaders_rpf_ok = bool(game_dir and (game_dir / "shaders.rpf").is_file())
+
+    if len(valid_blob_names) == 0 and valid_dxils == 0:
+        status = "empty"
+    elif corrupt_blobs > 0 or corrupt_dxils > 0 or missing_deleted > 0 or (len(valid_blob_names) > 0 and not wm_exists):
+        status = "needs_repair"
+    else:
+        status = "healthy"
+
+    return {
+        "status": status,
+        "full_hash_checked": full_hash,
+        "deleted_corrupt": delete_corrupt,
+        "ram_gb": detect_total_ram_gb(),
+        "recommended_batch_size": recommend_batch_size(detect_total_ram_gb()),
+        "scope": str(prod_scope) if prod_scope else None,
+        "valid_blobs": len(valid_blob_names),
+        "corrupt_blobs": corrupt_blobs,
+        "blobs_gib": round(blob_bytes / (1 << 30), 3),
+        "expected_recorded_blobs": len(recorded),
+        "missing_deleted_blobs": missing_deleted,
+        "valid_dxils": valid_dxils,
+        "corrupt_dxils": corrupt_dxils,
+        "dxil_gib": round(dxil_bytes / (1 << 30), 3),
+        "created_shaders_count": created_shaders_count,
+        "created_pipelines_count": created_pipelines_count,
+        "drawn_pipelines_count": drawn_lines,
+        "quad_pipelines_count": quad_lines,
+        "warm_manifest_exists": wm_exists,
+        "warm_manifest_bytes": wm_size,
+        "warm_manifest_entries": wm_entries,
+        "shaders_rpf_found": shaders_rpf_ok,
+    }
 
 
 def link_or_copy(src: Path, dst: Path) -> None:
@@ -526,6 +718,60 @@ def ensure_progress_ui() -> None:
     )
 
 
+def check_stop_requested(
+    proc: subprocess.Popen | None,
+    check: dict,
+    total_items: int,
+    p_idx: int,
+    phase_total: int,
+    phase: dict,
+    phase_done: int,
+    phase_items: int,
+    b_start: int,
+    b_end: int,
+    blobs_total: int,
+    dxil_total: int,
+) -> bool:
+    """Cooperatively pause compilation when `pattern-evidence/stop.request` exists."""
+    if not STOP_REQ.is_file():
+        return False
+    try:
+        STOP_REQ.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+    save_json(
+        STATE,
+        {
+            **check,
+            "total": total_items,
+            "phase": "Pausada",
+            "phase_index": p_idx + 1,
+            "phase_total": phase_total,
+            "phase_id": phase["id"],
+            "phase_title": phase["title"],
+            "phase_done": phase_done,
+            "phase_items": phase_items,
+            "batch_start": b_start,
+            "batch_end": b_end,
+            "blobs_total": blobs_total,
+            "shaders_dxil": dxil_total,
+            "updated": datetime.now().isoformat(timespec="seconds"),
+        },
+    )
+    print("Compilacao pausada com seguranca (checkpoint preservado).", flush=True)
+    return True
+
+
 def main() -> int:
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     game_dir, title = get_title_exe()
@@ -535,6 +781,12 @@ def main() -> int:
     rebuild = "--rebuild" in args
     unseen_only = "--unseen-only" in args
     no_ui = "--no-ui" in args
+    verify_flag = "--verify" in args
+    verify_hash_flag = "--verify-hash" in args
+    repair_flag = "--repair" in args
+    reset_progress_flag = "--reset-progress" in args
+    wipe_cache_flag = "--wipe-cache" in args
+    batch_size_arg = "auto"
     selected_phases: set[str] | None = set(UNSEEN_PHASE_IDS) if unseen_only else None
     exe_path = resolve_default_exe()
     console = "series-x"
@@ -557,13 +809,34 @@ def main() -> int:
             exe_path = Path(args[i])
         elif arg.startswith("--exe="):
             exe_path = Path(arg.split("=", 1)[1])
-        elif arg in {"--preview", "--rebuild", "--unseen-only", "--no-ui"}:
+        elif arg == "--batch-size" and i + 1 < len(args):
+            i += 1
+            batch_size_arg = args[i].strip().lower()
+        elif arg.startswith("--batch-size="):
+            batch_size_arg = arg.split("=", 1)[1].strip().lower()
+        elif arg in {
+            "--preview",
+            "--rebuild",
+            "--unseen-only",
+            "--no-ui",
+            "--verify",
+            "--verify-hash",
+            "--repair",
+            "--reset-progress",
+            "--wipe-cache",
+        }:
             pass
         elif not arg.startswith("-"):
             raise ValueError(f"Console invalido: {arg}")
         else:
             raise ValueError(f"Argumento desconhecido: {arg}")
         i += 1
+
+    if verify_flag or verify_hash_flag:
+        if not repair_flag:
+            report = verify_cache_integrity(game_dir, full_hash=verify_hash_flag, delete_corrupt=False)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
 
     if console not in {"series-s", "series-x"}:
         raise ValueError(f"Console invalido: {console}")
@@ -592,6 +865,11 @@ def main() -> int:
     except OSError:
         print("Outra compilacao ja esta em andamento.")
         return 2
+
+    try:
+        STOP_REQ.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     if not no_ui:
         ensure_progress_ui()
@@ -632,12 +910,56 @@ def main() -> int:
             },
         )
 
+        if wipe_cache_flag:
+            print("Limpando cache compilado (.blob / .dxil) mantendo data/ intacto...", flush=True)
+            for p_dir in (SHADERS_CACHE, BATCH):
+                if p_dir.is_dir():
+                    shutil.rmtree(p_dir, ignore_errors=True)
+            prod_scope_w = find_prod_scope()
+            if prod_scope_w is not None and prod_scope_w.is_dir():
+                shutil.rmtree(prod_scope_w, ignore_errors=True)
+            for p_file in (
+                EVIDENCE / "original.txt",
+                EVIDENCE / "published.txt",
+                JOURNAL,
+                BASELINE,
+                PIPELINES / "created-pipelines.bin",
+                PIPELINES / "created-shaders.bin",
+            ):
+                p_file.unlink(missing_ok=True)
+
+        if reset_progress_flag or wipe_cache_flag:
+            for cp in (CHECK, EVIDENCE / "checkpoint-unseen.json", EVIDENCE / "checkpoint-custom.json"):
+                cp.unlink(missing_ok=True)
+
+        if repair_flag:
+            print("Verificando integridade (BLAKE3 completo) e limpando arquivos corrompidos antes do reparo...", flush=True)
+            rep = verify_cache_integrity(game_dir, full_hash=True, delete_corrupt=True)
+            print(
+                f"Diagnostico pre-reparo: valid_blobs={rep['valid_blobs']} corrupt_blobs={rep['corrupt_blobs']} "
+                f"missing={rep['missing_deleted_blobs']} valid_dxils={rep['valid_dxils']} corrupt_dxils={rep['corrupt_dxils']}",
+                flush=True,
+            )
+            prod_scope_rep = find_prod_scope()
+            valid_now = sorted(scan_blobs(prod_scope_rep))
+            atomic(EVIDENCE / "original.txt", ("\n".join(valid_now) + ("\n" if valid_now else "")).encode("utf-8"))
+            if (EVIDENCE / "published.txt").is_file():
+                pub_now = sorted(set(valid_now) & {x.strip() for x in (EVIDENCE / "published.txt").read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()})
+                atomic(EVIDENCE / "published.txt", ("\n".join(pub_now) + ("\n" if pub_now else "")).encode("utf-8"))
+            if check_path.is_file():
+                check_path.unlink()
+
         plan, plan_sha = load_or_build_plan(game_dir, force_rebuild=rebuild, plan_cache_path=plan_cache_path)
         all_phases = plan["phases"]
         phases = [p for p in all_phases if selected_phases is None or p["id"] in selected_phases]
         total_items = sum(len(p["records"]) for p in phases)
         phase_total = len(phases)
-        print(f"Usando executavel LARP: {exe_path} | fases={phase_total} | itens={total_items}", flush=True)
+        ram_gb = detect_total_ram_gb()
+        print(
+            f"Usando executavel LARP: {exe_path} | fases={phase_total} | itens={total_items} | "
+            f"RAM={ram_gb:.1f} GiB | batch_size={batch_size_arg}",
+            flush=True,
+        )
 
         initial_check = {
             "plan_sha256": plan_sha,
@@ -713,6 +1035,7 @@ def main() -> int:
                     live_blobs = len(known_blobs)
                     live_dxil = count_shader_dxils(SHADERS_CACHE)
                     proc = launch_larp(title, console, PIPELINES, exe_path)
+                    paused_mid_seed = False
                     while proc.poll() is None:
                         now_m = time.monotonic()
                         if now_m - last_scan >= 6.0:
@@ -720,6 +1043,11 @@ def main() -> int:
                             live_blobs = count_blobs_fast(prod_scope)
                             live_dxil = count_shader_dxils(SHADERS_CACHE)
                             last_scan = now_m
+                        if check_stop_requested(
+                            proc, check, total_items, p_idx, phase_total, phase, 0, p_len, 0, end, live_blobs, live_dxil
+                        ):
+                            paused_mid_seed = True
+                            break
                         b_q, b_rem = parse_live_progress_from_log()
                         save_json(
                             STATE,
@@ -744,7 +1072,9 @@ def main() -> int:
                                 "updated": datetime.now().isoformat(timespec="seconds"),
                             },
                         )
-                        time.sleep(3)
+                        time.sleep(2)
+                    if paused_mid_seed:
+                        return 0
                     try:
                         log_stats = validate_log(phase["requires_stored_shaders"])
                         break
@@ -829,13 +1159,32 @@ def main() -> int:
             atomic(BATCH / "drawn-pipelines.txt", b"")
 
             quad_set = set(quad_keys)
-            batch_size = int(phase.get("batch_size", 8192))
+            default_bs = int(phase.get("batch_size", 8192))
+            if batch_size_arg == "max":
+                batch_size = max(1, p_len)
+            elif batch_size_arg == "auto":
+                rec_bs = recommend_batch_size(ram_gb)
+                if phase["id"] in ("quad_observed", "pred_quad_variants") or (quad_keys and len(quad_keys) == p_len):
+                    batch_size = max(4096, rec_bs // 2)
+                else:
+                    batch_size = rec_bs
+            else:
+                try:
+                    batch_size = max(256, int(batch_size_arg))
+                except ValueError:
+                    batch_size = default_bs
 
             while check["phase_done"] < p_len:
                 start = check["phase_done"]
-                # First batch in Phase 2 is a fast 256-item smoke batch
-                step = 256 if (p_idx == 1 and start == 0) else batch_size
+                # Keep fast 256-item smoke check only on small/default batch sizes
+                step = 256 if (p_idx == 1 and start == 0 and batch_size < 16384) else batch_size
                 end = min(start + step, p_len)
+
+                if check_stop_requested(
+                    None, check, total_items, p_idx, phase_total, phase, start, p_len, start, end,
+                    len(known_blobs), count_shader_dxils(SHADERS_CACHE)
+                ):
+                    return 0
 
                 while game_running():
                     save_json(
@@ -876,12 +1225,19 @@ def main() -> int:
                     live_blobs = len(known_blobs)
                     live_dxil = count_shader_dxils(SHADERS_CACHE)
                     proc = launch_larp(title, console, BATCH, exe_path)
+                    paused_mid_batch = False
                     while proc.poll() is None:
                         now_m = time.monotonic()
                         if now_m - last_scan >= 6.0:
                             live_blobs = count_blobs_fast(prod_scope)
                             live_dxil = count_shader_dxils(SHADERS_CACHE)
                             last_scan = now_m
+                        if check_stop_requested(
+                            proc, check, total_items, p_idx, phase_total, phase, start, p_len, start, end,
+                            live_blobs, live_dxil
+                        ):
+                            paused_mid_batch = True
+                            break
                         b_q, b_rem = parse_live_progress_from_log()
                         save_json(
                             STATE,
@@ -905,7 +1261,9 @@ def main() -> int:
                                 "updated": datetime.now().isoformat(timespec="seconds"),
                             },
                         )
-                        time.sleep(3)
+                        time.sleep(2)
+                    if paused_mid_batch:
+                        return 0
                     try:
                         log_stats = validate_log(phase["requires_stored_shaders"])
                         break

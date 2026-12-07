@@ -1,13 +1,11 @@
-"""Unified self-service dark-mode GUI launcher for LARP (Stock & Custom Editions).
+"""Unified dark-mode GUI launcher, precompiler controller & log console for LARP.
 
-Designed so any user (even without CLI experience) can:
-- Set and verify game-dir.txt (game_scarlett_master.exe + shaders.rpf)
-- Check & fix NVIDIA shader heap (2048 MiB) and 4 GB global shader disk-cache cap
-- Check & install Python `blake3` dependency if missing
-- Run 10-phase offline shader/PSO precompilation + live progress monitor
-- Configure Resolution, Ray Tracing presets (Series X & S), Upscaler Mode,
-  Frame Generation, and Target FPS (`settings.ini` + `options.ini`)
-- Manage saves, slots, portable backups/imports, and launch Series X / Series S
+Supports both official Stock LARP (v1.2.4 / v1.2.3) and Custom v1.2.4.1 builds:
+- Extensible i18n (locales/*.json) + OS locale auto-detection + English fallback
+- Non-blocking Win32 process detection (Toolhelp32) + background status worker
+- RAM-aware batch sizing, cooperative Pause/Resume, Start Over, Verify & Repair
+- Resolution, Ray Tracing presets (Series X & S), Upscaler, Frame Gen & FPS cap
+- Headless game launch with integrated live Console / Log viewer & Save Manager
 """
 
 from __future__ import annotations
@@ -15,7 +13,9 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import json
+import locale
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -25,6 +25,16 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+
+
+def enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 def resolve_root() -> Path:
@@ -44,17 +54,195 @@ TOOLS_PSO = ROOT / "tools"
 TOOLS_DEPS = (TOOLS_PSO / "blake3_deps") if (TOOLS_PSO / "blake3_deps").is_dir() else (ROOT / "blake3_deps")
 EVIDENCE = ROOT / "pattern-evidence"
 PROGRESS_JSON = EVIDENCE / "progress.json"
+CHECKPOINT_JSON = EVIDENCE / "checkpoint.json"
+PREFS_JSON = EVIDENCE / "launcher_prefs.json"
 WORKER_LOCK = EVIDENCE / "worker.lock"
+STOP_REQ = EVIDENCE / "stop.request"
+COMPILER_LOG = EVIDENCE / "compiler.log"
+PLAY_LOG = ROOT / "logs" / "play.log"
+CRASHES_LOG = ROOT / "data" / "7952987A" / "crashes.log"
 CACHE_DIR = ROOT / "cache"
 PIPELINES_DIR = CACHE_DIR / "pipelines"
 SHADERS_DIR = CACHE_DIR / "shaders"
 LARP_EXE = ROOT / "bin" / "larp.exe"
+LAUNCH_PS1 = ROOT / "bin" / "launch.ps1"
 OPTIONS_INI = ROOT / "options.ini"
 GAME_DIR_TXT = ROOT / "game-dir.txt"
 SETTINGS_INI = ROOT / "data" / "7952987A" / "settings.ini"
 
+# Guaranteed English fallback (kept 100% in parity with tools/launcher/locales/en.json)
+DEFAULT_EN: dict[str, str] = {
+    "title": "LARP {root} | Launcher & Precompiler",
+    "subtitle": "Personal Optimized Edition • Stock v1.2.4 & Custom v1.2.4.1 • No external support",
+    "ram_badge": "{ram:.0f} GB RAM",
+    "lang_lbl": "Language:",
+    "auto_lang": "Auto (System: {name})",
+    "faq_btn": "? FAQ",
+    "faq_title": "Help & Technical Q&A — LARP Launcher",
+    "faq_body": (
+        "1. What is BLAKE3 and why do I need it?\n"
+        "   • LARP names every shader ID, pipeline key, and .blob cache header (VICBLOB1) using BLAKE3 cryptographic hashes.\n"
+        "   • Python's stdlib lacks BLAKE3, so the precompiler uses the `blake3` package to map shaders from shaders.rpf, predict PSOs, and verify every .blob on disk.\n\n"
+        "2. Why Batch Size depends on RAM (and how much time can larger batches save)?\n"
+        "   • Stock LARP runs 8,192 PSOs per batch (~4.2 GB RAM) to avoid OOM on 16–32 GB PCs.\n"
+        "   • Each batch transition checks blobs and restarts larp.exe (~2–4 s, < 2% of total time). Larger batches (32k–64k on 64 GB RAM) cut transitions cleanly, though actual CPU compilation speed still dominates shader-heavy phases.\n\n"
+        "3. Verify Cache & Shaders vs Repair Missing vs Precompile All:\n"
+        "   • Verify inspects all .dxil shaders, .blob headers, deleted blobs, and warm-manifest-v1.bin without recompiling.\n"
+        "   • Repair Missing purges any corrupt files and re-runs the 10-phase check skipping all intact .blobs (~60k/s) so ONLY missing or deleted shaders/PSOs rebuild.\n\n"
+        "4. Can I use this with Original (Stock) LARP v1.2.4 (including batching)?\n"
+        "   • Yes! Official LARP already includes LARP_PRELOAD=1 and LARP_PIPELINE_CACHE_DIR, so isolated pattern-batch slicing works 100% on stock v1.2.4 without any code mods, and the precompiler auto-reads bin\\launch.ps1 to match stock's warm-manifest identity. Always precompile with the SAME larp.exe you play with, and set Shader Cache = Unlimited in NVIDIA Control Panel on stock.\n\n"
+        "5. Ray Tracing Presets on Series X & Series S:\n"
+        "   • Xbox Scarlett has no non-RT GI fallback (forcing DXR off makes interiors pitch black or crashes), so presets keep core DXR 1.1 GI active while scaling RT shadows, BVH, and GI quality.\n\n"
+        "6. Quick Backup vs Export Portable .zip vs Import:\n"
+        "   • Quick Backup saves a local snapshot in backups\\.\n"
+        "   • Export Portable lets you choose any folder (USB/cloud) with LEIA-ME-PORTATIL.txt.\n"
+        "   • Import .zip creates an auto-safety backup first and preserves the target PC's game-dir.txt.\n\n"
+        "7. NVIDIA 4 GB Shader Cache Cap (#2512):\n"
+        "   • Windows NVIDIA caps global D3DSCache at 4096 MB by default, evicting LARP's 85k–228k PSOs and forcing multi-second mid-game rebuilds. Use the Admin Fix button once."
+    ),
+    "sec_env": "1. Environment, Game Folder & NVIDIA Driver",
+    "browse": "Browse...",
+    "fix_nv": "Fix 4 GB Cap + 2 GB Heap (Admin)",
+    "reapply_nv": "Reapply (Admin)",
+    "install_b3": "Install blake3 (pip)",
+    "game_ok": "● Game folder OK: {dir} (shaders.rpf ready)",
+    "game_bad": "✖ Game folder missing or invalid (select folder with game_scarlett_master.exe + shaders.rpf)",
+    "b3_ok": "● Python BLAKE3: OK — used to compute LARP shader IDs and verify .blob cache integrity",
+    "b3_miss": "▲ Python BLAKE3: MISSING — required for shader IDs & .blob integrity checks (click to install)",
+    "nv_checking": "⏳ NVIDIA driver: checking NvAPI profile...",
+    "nv_ok": "● NVIDIA: 2048 MiB Heap OK | Global Shader Cache: Unlimited",
+    "nv_ok_stock": "● NVIDIA: 2048 MiB Heap OK | Stock build: set Shader Cache = Unlimited in NVIDIA App/Control Panel",
+    "nv_warn": "▲ NVIDIA WARNING: Global Cache capped at 4 GB (or Heap < 2 GB) — stutters likely; click Fix!",
+    "nv_busy": "⏳ NVIDIA: GPU/CPU busy compiling (auto-retrying NvAPI check in 10s...)",
+    "nv_none": "• NVIDIA nv-profile unavailable (non-NVIDIA GPU or missing bin\\larp.exe)",
+    "sec_pre": "2. Offline Shader & PSO Precompiler (10 Phases) & Integrity",
+    "batch_lbl": "Batch Size:",
+    "batch_auto": "Auto (Recommended for {ram:.0f} GB RAM → {rec:,})",
+    "batch_4k": "4,096 (Low RAM / 16 GB)",
+    "batch_8k": "8,192 (Conservative Default)",
+    "batch_16k": "16,384 (32 GB RAM)",
+    "batch_32k": "32,768 (48+ GB RAM)",
+    "batch_64k": "65,536 (64 GB RAM High Throughput)",
+    "batch_max": "Max (1 Batch per Phase)",
+    "btn_all": "Precompile All (10 Phases)",
+    "btn_resume": "▶ Resume ({pct:.1f}%)",
+    "btn_pause": "⏸ Pause",
+    "btn_restart": "↺ Start Over...",
+    "btn_unseen": "Unseen Only (8–10)",
+    "btn_verify": "Verify Cache & Shaders",
+    "btn_repair": "Repair Missing Only",
+    "btn_prog": "Detailed Monitor",
+    "pre_idle": "Ready (idle)",
+    "pre_run": "Compiling: Phase {idx}/{tot} ({pct:.1f}%)",
+    "pre_paused": "Paused at Phase {idx}/{tot} ({pct:.1f}%) — ready to resume",
+    "pre_done": "Precompilation finished! Cache sealed ({manifest}).",
+    "close_comp_title": "Precompilation Running in Background",
+    "close_comp_msg": (
+        "Precompilation is still active.\n\n"
+        "• Yes: Close Launcher window & KEEP precompiling in the background\n"
+        "• No: Pause compilation safely (preserving checkpoint) & close\n"
+        "• Cancel: Stay in Launcher"
+    ),
+    "restart_msg": (
+        "Choose how to start over:\n\n"
+        "• Yes (Fast Reset): Reset Phase 1 progress while keeping translated .dxil shaders and valid .blobs on disk\n"
+        "• No (Full Wipe): Delete all compiled .blob + .dxil cache files (keeps saves/data intact) and recompile 100% from scratch\n"
+        "• Cancel: Abort"
+    ),
+    "pause_sent": "Pause signal sent — waiting for active worker to save checkpoint...",
+    "cache_line": "Cache: {blobs:,} .blobs | {dxil:,} DXIL shaders | {manifest}",
+    "man_ok": "warm-manifest OK",
+    "man_no": "no warm-manifest yet",
+    "verify_title": "Cache & Shader Integrity Report",
+    "verify_healthy": "HEALTHY",
+    "verify_repair": "NEEDS REPAIR",
+    "verify_empty": "EMPTY (NOT COMPILED)",
+    "verify_body": (
+        "Status: {status}\n"
+        "Detected RAM: {ram:.1f} GB (Recommended batch: {rec:,})\n\n"
+        "• Pipeline .blobs: {valid_blobs:,} valid ({blobs_gib:.2f} GiB) | {corrupt_blobs} corrupt | {missing} missing from index\n"
+        "• Translated DXIL shaders: {valid_dxils:,} valid ({dxil_gib:.2f} GiB) | {corrupt_dxils} corrupt\n"
+        "• Warm manifest (warm-manifest-v1.bin): {wm_state}\n"
+        "• Active catalogs: {shaders_bin:,} shaders | {pipes_bin:,} PSOs | {drawn:,} drawn | {quads:,} quad\n"
+        "• Source shaders.rpf: {rpf}"
+    ),
+    "repair_confirm": (
+        "Run Repair Missing Only?\n\n"
+        "This verifies all .blobs with BLAKE3, deletes any corrupt entries, keeps every valid .blob (~60,000/s skip rate), "
+        "and compiles ONLY missing/deleted shaders and PSOs before resealing warm-manifest-v1.bin."
+    ),
+    "repair_started": "Repair Missing started in a console window.",
+    "no_compiler_script": "Precompiler script (run_v123_compiler.py) was not found in this folder.",
+    "sec_play": "3. Play & Graphics (settings.ini + options.ini)",
+    "res_lbl": "Resolution (next start):",
+    "res_default": "Console Default (4K SX / 1080p SS)",
+    "res_3840x2160": "3840x2160 (4K UHD)",
+    "res_2560x1440": "2560x1440 (1440p QHD)",
+    "res_1920x1080": "1920x1080 (1080p FHD)",
+    "res_1664x936": "1664x936 (936p)",
+    "res_1280x720": "1280x720 (720p HD)",
+    "res_3440x1440": "3440x1440 (21:9 Ultrawide)",
+    "res_5120x1440": "5120x1440 (32:9 Super Ultrawide)",
+    "rt_lbl": "Ray Tracing (SX & SS):",
+    "rt_off_min": "RT Off / Minimal (Max FPS)",
+    "rt_balanced": "RT Balanced (Default GI, Moving Off)",
+    "rt_console_default": "Console Default RT",
+    "rt_full_ultra": "RT Full / Ultra (SX & SS)",
+    "rt_custom": "Custom (F10 menu)",
+    "rt_note": "Note: Core DXR 1.1 GI remains active so interiors don't go black; presets scale RT shadows, BVH & GI.",
+    "upsc_lbl": "Upscaler Mode:",
+    "fg_lbl": "Frame Gen:",
+    "fps_lbl": "Target FPS:",
+    "btn_sx": "Play — Xbox Series X",
+    "btn_ss": "Play — Xbox Series S",
+    "btn_console": "Console / Log",
+    "btn_logs": "Open Logs",
+    "console_title": "LARP Integrated Live Console & Log Viewer",
+    "console_autoscroll": "Auto-scroll",
+    "console_copy": "Copy All",
+    "console_ziplogs": "Export Zip-Logs",
+    "console_source_play": "Game Log (logs\\play.log)",
+    "console_source_comp": "Precompiler Log (compiler.log)",
+    "ss_dlaa_warn": "Series S crashes on boot with Upscaler = 'native' (1080p DLAA). Switch automatically to 'quality'?",
+    "in_game_warn": "Close larp.exe before editing settings.ini so the in-game F10 menu does not overwrite changes.",
+    "sec_save": "4. Saves & Settings",
+    "btn_sm": "Save Manager",
+    "btn_bak": "Quick Backup",
+    "btn_port": "Export Portable .zip",
+    "btn_imp": "Import .zip / Restore",
+    "busy_warn": "A compilation or game session is already running. Wait for it to finish first.",
+    "footer_ready": "Ready",
+    "footer_verifying": "Scanning cache & shader headers...",
+    "footer_saving": "Creating snapshot backup...",
+    "footer_exporting": "Exporting portable save & config package...",
+    "footer_importing": "Importing backup & preserving local game-dir.txt...",
+    "footer_playing": "Game running ({console}) — closing Launcher keeps the game open",
+    "footer_exited_ok": "{console} closed cleanly (exit code 0, {dur})",
+    "footer_exited_err": "{console} exited with code {code} ({dur}) — Console opened",
+    "tip_game": "Folder containing game_scarlett_master.exe and shaders.rpf (saved to game-dir.txt).",
+    "tip_nv": "Checks 2048 MiB shader heap and NVIDIA 4 GB global disk cache cap (0x00AC8497).",
+    "tip_b3": "BLAKE3 hashes every shader ID, PSO key, and .blob checksum (VICBLOB1) during offline verification.",
+    "tip_batch": "Number of PSOs compiled per worker launch. Auto scales safely from 4k (16 GB) up to 64k (64+ GB RAM).",
+    "tip_all": "Compiles all 10 phases (228,467 items) using your selected Batch Size and seals warm-manifest-v1.bin.",
+    "tip_pause": "Safely stops the active compilation and keeps checkpoint.json so you can resume later.",
+    "tip_restart": "Restart precompilation from Phase 1 (keep DXIL shaders for fast reset, or perform full cache wipe).",
+    "tip_unseen": "Compiles only Phases 8–10 (unseen PS09 + SGD5 shader/pipeline pairs).",
+    "tip_verify": "Scans all .dxil and .blob headers, missing tracked blobs, and warm-manifest-v1.bin without modifying anything.",
+    "tip_repair": "Full BLAKE3 hash check, deletes corrupt files, skips intact .blobs (~60k/s), and rebuilds only missing shaders/PSOs.",
+    "tip_console": "Opens live color-coded log viewer for gameplay (play.log) and precompiler (compiler.log), plus crash inspection.",
+    "tip_res": "Output window & backbuffer size applied on next game launch (Series X & Series S).",
+    "tip_rt": "Tunes RT shadows, BVH quality, and GI in data\\7952987A\\settings.ini for both Series X and Series S.",
+    "tip_upsc": "Internal render resolution ratio for DLSS/FSR/DittoSR. Avoid 'native' on Series S.",
+    "tip_fg": "Generated frames per rendered frame (requires DLSS/FSR/DittoSR).",
+    "tip_fps": "Target frame-rate cap written to options.ini (read every launch).",
+    "tip_bak": "Instant timestamped zip snapshot saved locally in backups\\.",
+    "tip_port": "Choose where to save a full portable .zip (saves + F10/XML/controls + LEIA-ME-PORTATIL.txt) for another PC.",
+    "tip_imp": "Select any backup/portable .zip to restore. Auto-creates a safety backup first and keeps this PC's game-dir.txt.",
+}
+
+
 # ---------------------------------------------------------------------------
-# Fast in-process Win32 process enumeration (< 0.5 ms, zero subprocesses)
+# Fast in-process Win32 helpers (< 1 ms, zero subprocesses)
 # ---------------------------------------------------------------------------
 _TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -75,6 +263,20 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("sullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
 _k32 = ctypes.windll.kernel32
 _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -86,8 +288,28 @@ _k32.CloseHandle.restype = wintypes.BOOL
 _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
+def detect_total_ram_gb() -> float:
+    try:
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if _k32.GlobalMemoryStatusEx(ctypes.byref(st)) and st.ullTotalPhys > 0:
+            return round(st.ullTotalPhys / (1 << 30), 2)
+    except Exception:
+        pass
+    return 16.0
+
+
+def recommend_batch_size(ram_gb: float) -> int:
+    if ram_gb <= 16.5:
+        return 4096
+    if ram_gb <= 32.5:
+        return 16384
+    if ram_gb <= 48.5:
+        return 32768
+    return 65536
+
+
 def larp_exe_running_fast() -> bool:
-    """Return True if any `larp.exe` process is running via Toolhelp32 (< 0.5 ms)."""
     snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not snap or snap == _INVALID_HANDLE_VALUE:
         return False
@@ -105,7 +327,6 @@ def larp_exe_running_fast() -> bool:
 
 
 def compiler_or_game_running_fast(prog_info: dict | None = None, prog_mtime: float | None = None) -> tuple[bool, bool]:
-    """Return (compiler_running, larp_exe_running) without spawning subprocesses."""
     game = larp_exe_running_fast()
     comp = False
     if WORKER_LOCK.is_file() and prog_info is not None and prog_mtime is not None:
@@ -117,18 +338,93 @@ def compiler_or_game_running_fast(prog_info: dict | None = None, prog_mtime: flo
 
 
 # ---------------------------------------------------------------------------
-# Option definitions & settings.ini helpers
+# Extensible i18n loader & OS UI language detector
 # ---------------------------------------------------------------------------
-RES_OPTIONS = [
-    ("default", "Padrão Console (4K SX / 1080p SS)", "Console Default (4K SX / 1080p SS)"),
-    ("3840x2160", "3840x2160 (4K UHD)", "3840x2160 (4K UHD)"),
-    ("2560x1440", "2560x1440 (1440p QHD)", "2560x1440 (1440p QHD)"),
-    ("1920x1080", "1920x1080 (1080p FHD)", "1920x1080 (1080p FHD)"),
-    ("1664x936", "1664x936 (936p)", "1664x936 (936p)"),
-    ("1280x720", "1280x720 (720p HD)", "1280x720 (720p HD)"),
-    ("3440x1440", "3440x1440 (21:9 Ultrawide)", "3440x1440 (21:9 Ultrawide)"),
-    ("5120x1440", "5120x1440 (32:9 Super Ultrawide)", "5120x1440 (32:9 Super Ultrawide)"),
-]
+def discover_locales() -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    """Auto-discover <lang>.json bundles across repo & deployed locations."""
+    locales: dict[str, dict[str, str]] = {"en": dict(DEFAULT_EN)}
+    names: dict[str, str] = {"en": "English"}
+    search_dirs = [
+        Path(__file__).resolve().parent / "locales",
+        ROOT / "locales",
+        ROOT / "tools" / "launcher" / "locales",
+    ]
+    for ldir in search_dirs:
+        if not ldir.is_dir():
+            continue
+        for jf in sorted(ldir.glob("*.json")):
+            try:
+                raw = json.loads(jf.read_text(encoding="utf-8"))
+                meta = raw.get("_meta", {})
+                code = str(meta.get("code") or jf.stem).lower().split("-", 1)[0].split("_", 1)[0]
+                name = str(meta.get("name") or jf.stem)
+                strings = {k: str(v) for k, v in raw.items() if k != "_meta"}
+                locales[code] = strings
+                names[code] = name
+            except Exception:
+                pass
+    return locales, names
+
+
+def map_locale_tag(tag: str | None, available_codes: set[str]) -> str:
+    if not tag:
+        return "en"
+    norm = str(tag).strip().lower().split(".", 1)[0]
+    primary = norm.replace("_", "-").split("-", 1)[0]
+    return primary if primary in available_codes else "en"
+
+
+def detect_os_language(available_codes: set[str]) -> str:
+    try:
+        lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        win_tag = locale.windows_locale.get(lang_id)
+        if win_tag:
+            return map_locale_tag(win_tag, available_codes)
+    except Exception:
+        pass
+    try:
+        loc_tag = locale.getlocale()[0]
+        if loc_tag:
+            return map_locale_tag(loc_tag, available_codes)
+    except Exception:
+        pass
+    return map_locale_tag(os.environ.get("LANG"), available_codes)
+
+
+def load_prefs() -> dict[str, str]:
+    if PREFS_JSON.is_file():
+        try:
+            data = json.loads(PREFS_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {"language": "auto", "batch_size": "auto"}
+
+
+def save_prefs(prefs: dict[str, str]) -> None:
+    try:
+        EVIDENCE.mkdir(parents=True, exist_ok=True)
+        tmp = PREFS_JSON.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, PREFS_JSON)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Option mappings & settings.ini / options.ini helpers
+# ---------------------------------------------------------------------------
+RES_KEYS = (
+    ("default", "res_default"),
+    ("3840x2160", "res_3840x2160"),
+    ("2560x1440", "res_2560x1440"),
+    ("1920x1080", "res_1920x1080"),
+    ("1664x936", "res_1664x936"),
+    ("1280x720", "res_1280x720"),
+    ("3440x1440", "res_3440x1440"),
+    ("5120x1440", "res_5120x1440"),
+)
 
 RT_KEYS = (
     "rt_dynamic_shadows",
@@ -156,14 +452,7 @@ RT_PRESETS: dict[str, dict[str, str]] = {
         "bvh_quality": "default",
         "global_illumination_quality": "default",
     },
-    "console_default": {
-        "rt_dynamic_shadows": "default",
-        "rt_lod_light_shadows": "default",
-        "rt_directional_shadows": "default",
-        "rt_local_shadows": "default",
-        "bvh_quality": "default",
-        "global_illumination_quality": "default",
-    },
+    "console_default": {k: "default" for k in RT_KEYS},
     "full_ultra": {
         "rt_dynamic_shadows": "on",
         "rt_lod_light_shadows": "on",
@@ -174,122 +463,26 @@ RT_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-RT_OPTIONS = [
-    ("off_min", "RT Off / Mínimo (Máx FPS)", "RT Off / Minimal (Max FPS)"),
-    ("balanced", "RT Otimizado (GI Padrão, Sombras Móveis Off)", "RT Balanced (Default GI, Moving Off)"),
-    ("console_default", "RT Padrão do Console", "Console Default RT"),
-    ("full_ultra", "RT Completo / Ultra (SX & SS)", "RT Full / Ultra (SX & SS)"),
-    ("custom", "Personalizado (definido no F10)", "Custom (set in F10)"),
-]
-
-UPSCALER_MODE_VALUES = (
-    "default",
-    "native",
-    "ultra quality",
-    "quality",
-    "balanced",
-    "performance",
-    "ultra performance",
+RT_CHOICE_KEYS = (
+    ("off_min", "rt_off_min"),
+    ("balanced", "rt_balanced"),
+    ("console_default", "rt_console_default"),
+    ("full_ultra", "rt_full_ultra"),
+    ("custom", "rt_custom"),
 )
 
-FG_VALUES = ("default", "off", "2x", "3x", "4x")
+BATCH_CHOICES = (
+    ("auto", "batch_auto"),
+    ("4096", "batch_4k"),
+    ("8192", "batch_8k"),
+    ("16384", "batch_16k"),
+    ("32768", "batch_32k"),
+    ("65536", "batch_64k"),
+    ("max", "batch_max"),
+)
 
-STRINGS = {
-    "pt": {
-        "title": f"LARP {ROOT.name} | Launcher & Pré-Compilador",
-        "subtitle": "Edição Pessoal Otimizada • Compatível com Stock v1.2.4 e v1.2.4.1 • Sem suporte externo",
-        "lang_btn": "English",
-        "sec_env": "1. Ambiente, Pasta do Jogo & Driver NVIDIA",
-        "browse": "Selecionar pasta...",
-        "fix_nv": "Corrigir Limite 4 GB + Heap (Admin)",
-        "install_b3": "Instalar blake3 (pip)",
-        "sec_pre": "2. Pré-Compilador Offline de Shaders & PSOs (10 Fases)",
-        "btn_all": "Pré-Compilar Tudo (10 Fases)",
-        "btn_unseen": "Só Áreas Inéditas (Fases 8–10)",
-        "btn_prog": "Abrir Janela Detalhada",
-        "sec_play": "3. Jogar & Configurações (settings.ini + options.ini)",
-        "res_lbl": "Resolução (próximo início):",
-        "rt_lbl": "Ray Tracing (SX & SS):",
-        "rt_note": "Obs: DXR 1.1 GI base fica ativo para evitar interiores escuros; presets ajustam sombras RT, BVH e GI.",
-        "upsc_lbl": "Upscaler:",
-        "fg_lbl": "Frame Gen:",
-        "fps_lbl": "FPS:",
-        "btn_sx": "Jogar — Xbox Series X",
-        "btn_ss": "Jogar — Xbox Series S",
-        "btn_logs": "Abrir Logs",
-        "sec_save": "4. Saves & Configurações",
-        "btn_sm": "Gerenciador de Saves",
-        "btn_bak": "Backup Rápido",
-        "btn_port": "Exportar .zip Portátil",
-        "btn_imp": "Importar .zip / Restaurar",
-        "game_ok": "Jogo OK: {dir} (shaders.rpf encontrado)",
-        "game_bad": "Pasta do jogo não configurada ou sem game_scarlett_master.exe / shaders.rpf",
-        "b3_ok": "Python blake3: OK",
-        "b3_miss": "Python blake3: AUSENTE (clique para instalar)",
-        "nv_checking": "Driver NVIDIA: verificando...",
-        "nv_ok": "NVIDIA: Heap 2048 MiB OK | Shader Cache: Ilimitado",
-        "nv_ok_stock": "NVIDIA: Heap 2048 MiB OK | Em build stock, deixe Cache Ilimitado no Painel NVIDIA",
-        "nv_warn": "NVIDIA ATENÇÃO: Cache global ainda em 4 GB (ou Heap < 2 GB) — clique em Corrigir!",
-        "nv_busy": "NVIDIA: GPU/CPU ocupada compilando (verificando novamente...)",
-        "nv_none": "NVIDIA nv-profile indisponível ou sem GPU NVIDIA",
-        "pre_idle": "Pronto (ocioso)",
-        "pre_run": "Compilação em andamento: Fase {idx}/{tot} ({pct:.1f}%)",
-        "pre_done": "Pré-compilação concluída! Cache selado ({manifest}).",
-        "cache_line": "Cache: {blobs:,} blobs | {dxil:,} DXIL | {manifest}",
-        "man_ok": "warm-manifest OK",
-        "man_no": "sem warm-manifest ainda",
-        "busy_warn": "Uma compilação ou jogo já está rodando. Aguarde concluir antes de iniciar esta ação.",
-        "in_game_warn": "Feche o jogo (larp.exe) antes de editar settings.ini, senão o menu F10 pode sobrescrever.",
-        "ss_dlaa_warn": "Series S não suporta Upscaler = 'native' (1080p DLAA trava no boot). Deseja mudar automaticamente para 'quality'?",
-    },
-    "en": {
-        "title": f"LARP {ROOT.name} | Launcher & Precompiler",
-        "subtitle": "Personal Optimized Edition • Works with Stock v1.2.4 & v1.2.4.1 • No external support",
-        "lang_btn": "Português",
-        "sec_env": "1. Environment, Game Folder & NVIDIA Driver",
-        "browse": "Browse...",
-        "fix_nv": "Fix 4 GB Cap + 2 GB Heap (Admin)",
-        "install_b3": "Install blake3 (pip)",
-        "sec_pre": "2. Offline Shader & PSO Precompiler (10 Phases)",
-        "btn_all": "Precompile All (10 Phases)",
-        "btn_unseen": "Unseen Areas Only (Phases 8–10)",
-        "btn_prog": "Open Detailed Progress Window",
-        "sec_play": "3. Play & Graphics (settings.ini + options.ini)",
-        "res_lbl": "Resolution (next launch):",
-        "rt_lbl": "Ray Tracing (SX & SS):",
-        "rt_note": "Note: Core DXR 1.1 GI stays active to prevent dark interiors; presets scale RT shadows, BVH & GI.",
-        "upsc_lbl": "Upscaler:",
-        "fg_lbl": "Frame Gen:",
-        "fps_lbl": "FPS:",
-        "btn_sx": "Play — Xbox Series X",
-        "btn_ss": "Play — Xbox Series S",
-        "btn_logs": "Open Logs",
-        "sec_save": "4. Saves & Settings",
-        "btn_sm": "Open Save Manager",
-        "btn_bak": "Quick Backup",
-        "btn_port": "Export Portable .zip",
-        "btn_imp": "Import .zip / Restore",
-        "game_ok": "Game OK: {dir} (shaders.rpf found)",
-        "game_bad": "Game folder not configured or missing game_scarlett_master.exe / shaders.rpf",
-        "b3_ok": "Python blake3: OK",
-        "b3_miss": "Python blake3: MISSING (click to install)",
-        "nv_checking": "NVIDIA driver: checking...",
-        "nv_ok": "NVIDIA: 2048 MiB Heap OK | Global Shader Cache: Unlimited",
-        "nv_ok_stock": "NVIDIA: 2048 MiB Heap OK | On stock LARP, set Unlimited Cache in NVIDIA Control Panel",
-        "nv_warn": "NVIDIA WARNING: Global Shader Cache still capped at 4 GB (or Heap < 2 GB) — click Fix!",
-        "nv_busy": "NVIDIA: GPU/CPU busy compiling (auto-retrying check...)",
-        "nv_none": "NVIDIA nv-profile unavailable or non-NVIDIA GPU",
-        "pre_idle": "Ready (idle)",
-        "pre_run": "Compiling now: Phase {idx}/{tot} ({pct:.1f}%)",
-        "pre_done": "Precompilation finished! Cache ready ({manifest}).",
-        "cache_line": "Cache: {blobs:,} blobs | {dxil:,} DXIL | {manifest}",
-        "man_ok": "warm-manifest OK",
-        "man_no": "no warm-manifest yet",
-        "busy_warn": "A compilation or game session is already running. Wait for it to finish first.",
-        "in_game_warn": "Close the game (larp.exe) before editing settings.ini so the F10 menu won't overwrite changes.",
-        "ss_dlaa_warn": "Series S crashes at startup with Upscaler = 'native' (1080p DLAA). Switch automatically to 'quality'?",
-    },
-}
+UPSCALER_MODE_VALUES = ("default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance")
+FG_VALUES = ("default", "off", "2x", "3x", "4x")
 
 
 def count_blobs_quick() -> int:
@@ -430,8 +623,7 @@ def write_settings_ini_keys(updates: dict[str, str], path: Path = SETTINGS_INI) 
             inserted = False
             for idx, ln in enumerate(out):
                 if ln.strip().lower() == sec:
-                    ins_lines = [f"{k} = {v}" for k, v in adds]
-                    out[idx + 1 : idx + 1] = ins_lines
+                    out[idx + 1 : idx + 1] = [f"{k} = {v}" for k, v in adds]
                     inserted = True
                     break
             if not inserted:
@@ -450,21 +642,255 @@ def detect_rt_preset(cfg: dict[str, str]) -> str:
     return "custom"
 
 
-def read_progress_safe() -> tuple[dict | None, float | None]:
-    if not PROGRESS_JSON.is_file():
+def read_json_safe(path: Path) -> tuple[dict | None, float | None]:
+    if not path.is_file():
         return None, None
     try:
-        st = PROGRESS_JSON.stat()
-        info = json.loads(PROGRESS_JSON.read_text(encoding="utf-8"))
-        return info, st.st_mtime
+        st = path.stat()
+        return json.loads(path.read_text(encoding="utf-8")), st.st_mtime
     except Exception:
         return None, None
 
 
+# ---------------------------------------------------------------------------
+# UI Helpers: HoverTooltip & Integrated Live Console Window
+# ---------------------------------------------------------------------------
+class HoverTooltip:
+    def __init__(self, widget: tk.Widget, text_fn) -> None:
+        self.widget = widget
+        self.text_fn = text_fn
+        self._after_id: str | None = None
+        self._tip: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _evt=None) -> None:
+        self._cancel()
+        self._after_id = self.widget.after(450, self._show)
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        txt = self.text_fn()
+        if not txt:
+            return
+        self._hide()
+        try:
+            x = self.widget.winfo_rootx() + 18
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f"+{x}+{y}")
+            tw.configure(bg="#30363d", padx=1, pady=1)
+            lbl = tk.Label(
+                tw, text=txt, bg="#0d1117", fg="#c9d1d9", justify="left",
+                wraplength=360, font=("Segoe UI", 8), padx=8, pady=5,
+            )
+            lbl.pack()
+            self._tip = tw
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _evt=None) -> None:
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
+class ConsoleWindow:
+    """Integrated live color-coded log & crash viewer."""
+
+    def __init__(self, app: "LauncherApp", initial_source: str = "play") -> None:
+        self.app = app
+        self.top = tk.Toplevel(app.win)
+        self.top.geometry("920x520")
+        self.top.configure(bg="#14171d")
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self._closed = False
+        self._last_sig: tuple[str, int, int] | None = None
+
+        bar = tk.Frame(self.top, bg="#1b2029", padx=12, pady=8)
+        bar.pack(fill="x")
+        self.source_var = tk.StringVar(value=initial_source)
+        self.rb_play = tk.Radiobutton(
+            bar, variable=self.source_var, value="play", bg="#1b2029", fg="#e6edf3",
+            selectcolor="#2b3240", activebackground="#1b2029", activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"), command=self.force_refresh,
+        )
+        self.rb_play.pack(side="left", padx=(0, 12))
+        self.rb_comp = tk.Radiobutton(
+            bar, variable=self.source_var, value="comp", bg="#1b2029", fg="#e6edf3",
+            selectcolor="#2b3240", activebackground="#1b2029", activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"), command=self.force_refresh,
+        )
+        self.rb_comp.pack(side="left", padx=(0, 12))
+
+        self.auto_scroll = tk.BooleanVar(value=True)
+        self.chk_scroll = tk.Checkbutton(
+            bar, variable=self.auto_scroll, bg="#1b2029", fg="#9db4cc", selectcolor="#2b3240",
+            activebackground="#1b2029", activeforeground="#ffffff", font=("Segoe UI", 9),
+        )
+        self.chk_scroll.pack(side="left")
+
+        self.btn_zip = tk.Button(
+            bar, bg="#2b3240", fg="#ffffff", relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 8, "bold"), command=self.run_zip_logs,
+        )
+        self.btn_zip.pack(side="right", padx=(6, 0))
+        self.btn_logs = tk.Button(
+            bar, bg="#2b3240", fg="#ffffff", relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 8, "bold"), command=self.app.open_logs,
+        )
+        self.btn_logs.pack(side="right", padx=(6, 0))
+        self.btn_copy = tk.Button(
+            bar, bg="#2b3240", fg="#ffffff", relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 8, "bold"), command=self.copy_all,
+        )
+        self.btn_copy.pack(side="right")
+
+        txt_wrap = tk.Frame(self.top, bg="#0d1117", padx=8, pady=8)
+        txt_wrap.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(txt_wrap, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.txt = tk.Text(
+            txt_wrap, bg="#0d1117", fg="#c9d1d9", font=("Consolas", 9),
+            yscrollcommand=scroll.set, wrap="none", borderwidth=0, highlightthickness=0,
+        )
+        self.txt.pack(side="left", fill="both", expand=True)
+        scroll.config(command=self.txt.yview)
+        self.txt.tag_configure("err", foreground="#ff7b72")
+        self.txt.tag_configure("warn", foreground="#d29922")
+        self.txt.tag_configure("ok", foreground="#7ee787")
+        self.txt.config(state="disabled")
+
+        self.refresh_texts()
+        self.tick()
+
+    def refresh_texts(self) -> None:
+        if self._closed:
+            return
+        self.top.title(self.app.t("console_title"))
+        self.rb_play.config(text=self.app.t("console_source_play"))
+        self.rb_comp.config(text=self.app.t("console_source_comp"))
+        self.chk_scroll.config(text=self.app.t("console_autoscroll"))
+        self.btn_copy.config(text=self.app.t("console_copy"))
+        self.btn_logs.config(text=self.app.t("btn_logs"))
+        self.btn_zip.config(text=self.app.t("console_ziplogs"))
+
+    def force_refresh(self) -> None:
+        self._last_sig = None
+        self._load_now()
+
+    def _load_now(self) -> None:
+        src = self.source_var.get()
+        p = PLAY_LOG if src == "play" else COMPILER_LOG
+        if not p.is_file():
+            sig = (src, -1, 0)
+            if sig != self._last_sig:
+                self._last_sig = sig
+                self._set_lines([f"[{p}] — (not created yet)"])
+            return
+        try:
+            st = p.stat()
+            sig = (src, st.st_size, st.st_mtime_ns)
+            if sig == self._last_sig:
+                return
+            self._last_sig = sig
+            with p.open("rb") as f:
+                if st.st_size > 262144:
+                    f.seek(st.st_size - 262144)
+                raw = f.read().decode("utf-8", errors="replace")
+            raw = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+            lines = raw.splitlines()[-800:]
+            if src == "play" and CRASHES_LOG.is_file():
+                c_txt = CRASHES_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()[-15:]
+                if c_txt:
+                    lines += ["", "=== data\\7952987A\\crashes.log (tail) ==="] + c_txt
+            self._set_lines(lines)
+        except Exception:
+            pass
+
+    def _set_lines(self, lines: list[str]) -> None:
+        self.txt.config(state="normal")
+        self.txt.delete("1.0", "end")
+        for ln in lines:
+            low = ln.lower()
+            tag = None
+            if any(w in low for w in ("error", "fatal", "crash", "panic", "exception")):
+                tag = "err"
+            elif "warn" in low:
+                tag = "warn"
+            elif any(w in low for w in ("made=", "concluida", "healthy", "unlimited")):
+                tag = "ok"
+            if tag:
+                self.txt.insert("end", ln + "\n", tag)
+            else:
+                self.txt.insert("end", ln + "\n")
+        if self.auto_scroll.get():
+            self.txt.see("end")
+        self.txt.config(state="disabled")
+
+    def tick(self) -> None:
+        if self._closed:
+            return
+        self._load_now()
+        self.top.after(1000, self.tick)
+
+    def copy_all(self) -> None:
+        content = self.txt.get("1.0", "end")
+        self.top.clipboard_clear()
+        self.top.clipboard_append(content)
+
+    def run_zip_logs(self) -> None:
+        if not LARP_EXE.is_file():
+            return
+        try:
+            out = subprocess.check_output(
+                [str(LARP_EXE), "zip-logs"], cwd=ROOT, stderr=subprocess.STDOUT, text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=20,
+            )
+            messagebox.showinfo(self.app.t("console_title"), out.strip()[-500:])
+        except Exception as exc:
+            messagebox.showerror(self.app.t("console_title"), str(exc))
+
+    def close(self) -> None:
+        self._closed = True
+        self.app.console_win = None
+        self.top.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Main Application
+# ---------------------------------------------------------------------------
 class LauncherApp:
     def __init__(self, root_win: tk.Tk) -> None:
         self.win = root_win
-        self.lang = "pt"
+        self.locales, self.locale_names = discover_locales()
+        self.available_codes = set(self.locales.keys())
+        self.os_lang = detect_os_language(self.available_codes)
+        self.prefs = load_prefs()
+        self.lang_pref = self.prefs.get("language", "auto")
+        if self.lang_pref != "auto" and self.lang_pref not in self.available_codes:
+            self.lang_pref = "auto"
+        self.active_lang = self.os_lang if self.lang_pref == "auto" else self.lang_pref
+
+        self.ram_gb = detect_total_ram_gb()
+        self.rec_batch = recommend_batch_size(self.ram_gb)
+        self._cur_batch_code = self.prefs.get("batch_size", "auto")
+        if self._cur_batch_code not in {c[0] for c in BATCH_CHOICES}:
+            self._cur_batch_code = "auto"
+
         self._closing = False
         self._nv_recheck = threading.Event()
         self._bg_lock = threading.Lock()
@@ -476,16 +902,25 @@ class LauncherApp:
             "manifest": False,
             "nv_state": "checking",
         }
+        self._ui_queue: queue.Queue[tuple[str, str, str, bool]] = queue.Queue()
         self._last_nv_drawn = ""
-        self._res_labels: dict[str, str] = {}
-        self._rt_labels: dict[str, str] = {}
+        self._b3_visible: bool | None = None
+        self.console_win: ConsoleWindow | None = None
+        self._active_game_procs: list[subprocess.Popen] = []
 
-        self.win.geometry("780x740")
-        self.win.minsize(720, 680)
+        self._configure_theme()
+        self.win.geometry("880x810")
+        self.win.minsize(800, 740)
         self.win.configure(bg="#14171d")
         self.win.resizable(True, True)
         self.win.protocol("WM_DELETE_WINDOW", self.on_close)
 
+        self._build_ui()
+        self.apply_texts()
+        threading.Thread(target=self._bg_worker_loop, daemon=True).start()
+        self.win.after(150, self.poll_status)
+
+    def _configure_theme(self) -> None:
         style = ttk.Style()
         style.theme_use("clam")
         style.configure(
@@ -495,206 +930,299 @@ class LauncherApp:
             borderwidth=0,
             thickness=14,
         )
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground="#242a35",
+            background="#2d3544",
+            foreground="#e6edf3",
+            arrowcolor="#9db4cc",
+            bordercolor="#364052",
+            lightcolor="#364052",
+            darkcolor="#242a35",
+            padding=4,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", "#242a35"), ("disabled", "#1b2029")],
+            background=[("active", "#364052"), ("readonly", "#2d3544")],
+            foreground=[("readonly", "#e6edf3"), ("disabled", "#8b949e")],
+        )
+        self.win.option_add("*TCombobox*Listbox*Background", "#1b2029")
+        self.win.option_add("*TCombobox*Listbox*Foreground", "#e6edf3")
+        self.win.option_add("*TCombobox*Listbox*selectBackground", "#1f6feb")
+        self.win.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
 
+    def _build_ui(self) -> None:
         # Header
         hdr = tk.Frame(self.win, bg="#1b2029", pady=10, padx=16)
         hdr.pack(fill="x")
         left = tk.Frame(hdr, bg="#1b2029")
         left.pack(side="left", fill="x", expand=True)
-        self.lbl_title = tk.Label(left, bg="#1b2029", fg="#ffffff", font=("Segoe UI", 14, "bold"), anchor="w")
+        self.lbl_title = tk.Label(left, bg="#1b2029", fg="#ffffff", font=("Segoe UI", 13, "bold"), anchor="w")
         self.lbl_title.pack(fill="x")
         self.lbl_sub = tk.Label(left, bg="#1b2029", fg="#8b949e", font=("Segoe UI", 9), anchor="w")
         self.lbl_sub.pack(fill="x")
-        self.btn_lang = tk.Button(
-            hdr, bg="#2b3240", fg="#e6edf3", relief="flat", padx=10, pady=4,
-            font=("Segoe UI", 9, "bold"), command=self.toggle_lang,
-        )
-        self.btn_lang.pack(side="right")
 
-        body = tk.Frame(self.win, bg="#14171d", padx=16, pady=8)
+        right = tk.Frame(hdr, bg="#1b2029")
+        right.pack(side="right")
+        self.lbl_ram_badge = tk.Label(
+            right, bg="#262d38", fg="#7ee787", font=("Segoe UI", 8, "bold"), padx=8, pady=4,
+        )
+        self.lbl_ram_badge.pack(side="left", padx=(0, 8))
+        self.btn_faq = self.make_btn(right, "#2b3240", self.open_faq)
+        self.btn_faq.pack(side="left", padx=(0, 8))
+        self.lbl_lang = tk.Label(right, bg="#1b2029", fg="#9db4cc", font=("Segoe UI", 9))
+        self.lbl_lang.pack(side="left", padx=(0, 4))
+        self.lang_var = tk.StringVar()
+        self.lang_combo = ttk.Combobox(right, textvariable=self.lang_var, style="Dark.TCombobox", width=24, state="readonly")
+        self.lang_combo.pack(side="left")
+        self.lang_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_lang_selected())
+
+        body = tk.Frame(self.win, bg="#14171d", padx=16, pady=6)
         body.pack(fill="both", expand=True)
 
-        # 1. Env & NVIDIA
+        # 1. Environment, Game Folder & NVIDIA
         self.f_env = self.make_section(body)
-        r1 = tk.Frame(self.f_env, bg="#1b2029")
-        r1.pack(fill="x", pady=2)
-        self.lbl_game = tk.Label(r1, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
-        self.lbl_game.pack(side="left", fill="x", expand=True)
-        self.btn_browse = self.make_btn(r1, "#2b3240", self.choose_game_dir)
-        self.btn_browse.pack(side="right", padx=(8, 0))
+        self.f_env.columnconfigure(0, weight=1)
+        self.lbl_game = tk.Label(self.f_env, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
+        self.lbl_game.grid(row=0, column=0, sticky="ew", pady=2)
+        self.btn_browse = self.make_btn(self.f_env, "#2b3240", self.choose_game_dir)
+        self.btn_browse.grid(row=0, column=1, columnspan=2, sticky="e", padx=(8, 0), pady=2)
 
-        r2 = tk.Frame(self.f_env, bg="#1b2029")
-        r2.pack(fill="x", pady=2)
-        self.lbl_nv = tk.Label(r2, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
-        self.lbl_nv.pack(side="left", fill="x", expand=True)
-        self.btn_nv_recheck = self.make_btn(r2, "#2b3240", self.trigger_nv_recheck, text="↻")
-        self.btn_nv_recheck.pack(side="right", padx=(6, 0))
-        self.btn_nv = self.make_btn(r2, "#9a6700", self.fix_nvidia_admin)
-        self.btn_nv.pack(side="right", padx=(8, 0))
+        self.lbl_nv = tk.Label(self.f_env, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
+        self.lbl_nv.grid(row=1, column=0, sticky="ew", pady=2)
+        self.btn_nv = self.make_btn(self.f_env, "#9a6700", self.fix_nvidia_admin)
+        self.btn_nv.grid(row=1, column=1, sticky="e", padx=(8, 4), pady=2)
+        self.btn_nv_recheck = self.make_btn(self.f_env, "#2b3240", self.trigger_nv_recheck, text="↻")
+        self.btn_nv_recheck.grid(row=1, column=2, sticky="e", pady=2)
 
-        r3 = tk.Frame(self.f_env, bg="#1b2029")
-        r3.pack(fill="x", pady=2)
-        self.lbl_b3 = tk.Label(r3, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
-        self.lbl_b3.pack(side="left", fill="x", expand=True)
-        self.btn_b3 = self.make_btn(r3, "#2b3240", self.install_blake3)
-        self.btn_b3.pack(side="right", padx=(8, 0))
+        self.lbl_b3 = tk.Label(self.f_env, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
+        self.lbl_b3.grid(row=2, column=0, sticky="ew", pady=2)
+        self.btn_b3 = self.make_btn(self.f_env, "#9a6700", self.install_blake3)
+        self.btn_b3.grid(row=2, column=1, columnspan=2, sticky="e", padx=(8, 0), pady=2)
 
-        # 2. Precompiler
+        # 2. Precompiler & Integrity
         self.f_pre = self.make_section(body)
         self.lbl_pre_status = tk.Label(self.f_pre, bg="#1b2029", fg="#ffffff", font=("Segoe UI", 10, "bold"), anchor="w")
         self.lbl_pre_status.pack(fill="x", pady=(0, 4))
         self.bar_pre = ttk.Progressbar(self.f_pre, style="Launch.Horizontal.TProgressbar", maximum=100, value=0)
-        self.bar_pre.pack(fill="x", pady=(0, 6))
+        self.bar_pre.pack(fill="x", pady=(0, 5))
         self.lbl_cache = tk.Label(self.f_pre, bg="#1b2029", fg="#58d8b0", font=("Segoe UI", 9, "bold"), anchor="w")
         self.lbl_cache.pack(fill="x", pady=(0, 6))
 
+        batch_row = tk.Frame(self.f_pre, bg="#1b2029")
+        batch_row.pack(fill="x", pady=(0, 6))
+        self.lbl_batch = tk.Label(batch_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_batch.pack(side="left", padx=(0, 6))
+        self.batch_var = tk.StringVar()
+        self.batch_combo = ttk.Combobox(batch_row, textvariable=self.batch_var, style="Dark.TCombobox", width=36, state="readonly")
+        self.batch_combo.pack(side="left")
+        self.batch_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_batch_change())
+        self.btn_prog = self.make_btn(batch_row, "#2b3240", self.open_progress_window)
+        self.btn_prog.pack(side="right")
+
         pr_btns = tk.Frame(self.f_pre, bg="#1b2029")
         pr_btns.pack(fill="x")
-        self.btn_all = self.make_btn(pr_btns, "#1f6feb", lambda: self.run_cmd_file("Compile-All-1241.cmd"))
-        self.btn_all.pack(side="left", padx=(0, 8))
-        self.btn_unseen = self.make_btn(pr_btns, "#2b3240", lambda: self.run_cmd_file("Compile-Unseen.cmd"))
-        self.btn_unseen.pack(side="left", padx=(0, 8))
-        self.btn_prog = self.make_btn(pr_btns, "#2b3240", self.open_progress_window)
-        self.btn_prog.pack(side="left")
+        self.btn_all = self.make_btn(pr_btns, "#1f6feb", self.start_or_resume_all)
+        self.btn_all.pack(side="left", padx=(0, 6))
+        self.btn_pause = self.make_btn(pr_btns, "#8b2d2d", self.pause_compilation)
+        self.btn_pause.pack(side="left", padx=(0, 6))
+        self.btn_restart = self.make_btn(pr_btns, "#2b3240", self.restart_compilation)
+        self.btn_restart.pack(side="left", padx=(0, 6))
+        self.btn_unseen = self.make_btn(pr_btns, "#2b3240", lambda: self.launch_compiler_action(extra_args=["--unseen-only"]))
+        self.btn_unseen.pack(side="left", padx=(0, 6))
+        self.btn_verify = self.make_btn(pr_btns, "#238636", self.verify_cache_async)
+        self.btn_verify.pack(side="left", padx=(0, 6))
+        self.btn_repair = self.make_btn(pr_btns, "#6e40c9", self.repair_cache_action)
+        self.btn_repair.pack(side="left")
 
-        # 3. Play, Resolution, Ray Tracing, Upscaler, FG & FPS
+        # 3. Play & Graphics (2-column responsive grid)
         self.f_play = self.make_section(body)
+        self.f_play.columnconfigure(1, weight=1)
+        self.f_play.columnconfigure(3, weight=1)
         cfg = read_settings_ini()
 
-        # Row A: Resolution + Ray Tracing
-        cfg_row1 = tk.Frame(self.f_play, bg="#1b2029")
-        cfg_row1.pack(fill="x", pady=(0, 4))
-        self.lbl_res = tk.Label(cfg_row1, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
-        self.lbl_res.pack(side="left", padx=(0, 6))
+        self.lbl_res = tk.Label(self.f_play, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
+        self.lbl_res.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
         self.res_var = tk.StringVar()
-        self.res_combo = ttk.Combobox(cfg_row1, textvariable=self.res_var, width=28, state="readonly")
-        self.res_combo.pack(side="left", padx=(0, 12))
+        self.res_combo = ttk.Combobox(self.f_play, textvariable=self.res_var, style="Dark.TCombobox", state="readonly")
+        self.res_combo.grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=3)
         self.res_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_res_change())
 
-        self.lbl_rt = tk.Label(cfg_row1, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
-        self.lbl_rt.pack(side="left", padx=(0, 6))
+        self.lbl_rt = tk.Label(self.f_play, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9), anchor="w")
+        self.lbl_rt.grid(row=0, column=2, sticky="w", padx=(0, 6), pady=3)
         self.rt_var = tk.StringVar()
-        self.rt_combo = ttk.Combobox(cfg_row1, textvariable=self.rt_var, width=32, state="readonly")
-        self.rt_combo.pack(side="left")
+        self.rt_combo = ttk.Combobox(self.f_play, textvariable=self.rt_var, style="Dark.TCombobox", state="readonly")
+        self.rt_combo.grid(row=0, column=3, sticky="ew", pady=3)
         self.rt_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_rt_change())
 
         self.lbl_rt_note = tk.Label(self.f_play, bg="#1b2029", fg="#8b949e", font=("Segoe UI", 8), anchor="w")
-        self.lbl_rt_note.pack(fill="x", pady=(0, 6))
+        self.lbl_rt_note.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 6))
 
-        # Row B: Upscaler, FG, FPS
-        cfg_row2 = tk.Frame(self.f_play, bg="#1b2029")
-        cfg_row2.pack(fill="x", pady=(0, 8))
-        self.lbl_upsc = tk.Label(cfg_row2, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        sub_row = tk.Frame(self.f_play, bg="#1b2029")
+        sub_row.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self.lbl_upsc = tk.Label(sub_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
         self.lbl_upsc.pack(side="left", padx=(0, 6))
         u_cur = cfg.get("upscaler_mode", "default")
         u_vals = UPSCALER_MODE_VALUES if u_cur in UPSCALER_MODE_VALUES else (UPSCALER_MODE_VALUES + (u_cur,))
         self.upsc_var = tk.StringVar(value=u_cur)
-        self.upsc_combo = ttk.Combobox(cfg_row2, textvariable=self.upsc_var, values=u_vals, width=16, state="readonly")
-        self.upsc_combo.pack(side="left", padx=(0, 12))
+        self.upsc_combo = ttk.Combobox(sub_row, textvariable=self.upsc_var, style="Dark.TCombobox", values=u_vals, width=17, state="readonly")
+        self.upsc_combo.pack(side="left", padx=(0, 14))
         self.upsc_combo.bind("<<ComboboxSelected>>", lambda _e: self.save_setting_pair("upscaler_mode", self.upsc_var.get()))
 
-        self.lbl_fg = tk.Label(cfg_row2, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_fg = tk.Label(sub_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
         self.lbl_fg.pack(side="left", padx=(0, 6))
         fg_cur = cfg.get("frame_generation", "default")
         fg_vals = FG_VALUES if fg_cur in FG_VALUES else (FG_VALUES + (fg_cur,))
         self.fg_var = tk.StringVar(value=fg_cur)
-        self.fg_combo = ttk.Combobox(cfg_row2, textvariable=self.fg_var, values=fg_vals, width=8, state="readonly")
-        self.fg_combo.pack(side="left", padx=(0, 12))
+        self.fg_combo = ttk.Combobox(sub_row, textvariable=self.fg_var, style="Dark.TCombobox", values=fg_vals, width=9, state="readonly")
+        self.fg_combo.pack(side="left", padx=(0, 14))
         self.fg_combo.bind("<<ComboboxSelected>>", lambda _e: self.save_setting_pair("frame_generation", self.fg_var.get()))
 
-        self.lbl_fps = tk.Label(cfg_row2, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_fps = tk.Label(sub_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
         self.lbl_fps.pack(side="left", padx=(0, 6))
         self.fps_var = tk.StringVar(value=read_fps_cap())
-        fps_menu = ttk.Combobox(cfg_row2, textvariable=self.fps_var, values=("30", "40", "60"), width=4, state="readonly")
-        fps_menu.pack(side="left")
-        fps_menu.bind("<<ComboboxSelected>>", lambda _e: write_fps_cap(self.fps_var.get()))
+        self.fps_combo = ttk.Combobox(sub_row, textvariable=self.fps_var, style="Dark.TCombobox", values=("30", "40", "60"), width=5, state="readonly")
+        self.fps_combo.pack(side="left")
+        self.fps_combo.bind("<<ComboboxSelected>>", lambda _e: write_fps_cap(self.fps_var.get()))
 
-        # Row C: Launch buttons
         pl_row = tk.Frame(self.f_play, bg="#1b2029")
-        pl_row.pack(fill="x")
+        pl_row.grid(row=3, column=0, columnspan=4, sticky="ew")
         self.btn_sx = self.make_btn(pl_row, "#238636", lambda: self.launch_game(False))
         self.btn_sx.pack(side="left", padx=(0, 8))
         self.btn_ss = self.make_btn(pl_row, "#2ea043", lambda: self.launch_game(True))
         self.btn_ss.pack(side="left", padx=(0, 8))
         self.btn_logs = self.make_btn(pl_row, "#2b3240", self.open_logs)
         self.btn_logs.pack(side="right")
+        self.btn_console = self.make_btn(pl_row, "#2b3240", lambda: self.open_console("play"))
+        self.btn_console.pack(side="right", padx=(0, 8))
 
-        # 4. Save Manager
+        # 4. Saves & Settings
         self.f_save = self.make_section(body)
         sv_row = tk.Frame(self.f_save, bg="#1b2029")
         sv_row.pack(fill="x")
         self.btn_sm = self.make_btn(sv_row, "#2b3240", lambda: self.run_cmd_file("Manage-Saves.cmd", allow_while_compile=True))
         self.btn_sm.pack(side="left", padx=(0, 8))
-        self.btn_bak = self.make_btn(sv_row, "#2b3240", lambda: self.run_save_action("backup", label="launcher"))
+        self.btn_bak = self.make_btn(sv_row, "#2b3240", lambda: self.run_save_async("backup", "footer_saving", label="launcher"))
         self.btn_bak.pack(side="left", padx=(0, 8))
         self.btn_port = self.make_btn(sv_row, "#2b3240", self.export_portable_zip)
         self.btn_port.pack(side="left", padx=(0, 8))
         self.btn_imp = self.make_btn(sv_row, "#2b3240", self.import_portable_zip)
         self.btn_imp.pack(side="left")
 
+        # Footer Status Bar
+        self.footer = tk.Label(
+            self.win, bg="#0d1117", fg="#9db4cc", font=("Segoe UI", 8), anchor="w", padx=16, pady=5,
+        )
+        self.footer.pack(fill="x", side="bottom")
+
         self._cur_res_code = cfg.get("resolution", "default")
-        if self._cur_res_code not in {r[0] for r in RES_OPTIONS}:
+        if self._cur_res_code not in {r[0] for r in RES_KEYS}:
             self._cur_res_code = "default"
         self._cur_rt_code = detect_rt_preset(cfg)
 
-        self.apply_texts()
-        threading.Thread(target=self._bg_worker_loop, daemon=True).start()
-        self.win.after(150, self.poll_status)
-
-    def on_close(self) -> None:
-        self._closing = True
-        self._nv_recheck.set()
-        self.win.destroy()
+        # Tooltips
+        HoverTooltip(self.btn_browse, lambda: self.t("tip_game"))
+        HoverTooltip(self.btn_nv, lambda: self.t("tip_nv"))
+        HoverTooltip(self.lbl_b3, lambda: self.t("tip_b3"))
+        HoverTooltip(self.batch_combo, lambda: self.t("tip_batch"))
+        HoverTooltip(self.btn_all, lambda: self.t("tip_all"))
+        HoverTooltip(self.btn_pause, lambda: self.t("tip_pause"))
+        HoverTooltip(self.btn_restart, lambda: self.t("tip_restart"))
+        HoverTooltip(self.btn_unseen, lambda: self.t("tip_unseen"))
+        HoverTooltip(self.btn_verify, lambda: self.t("tip_verify"))
+        HoverTooltip(self.btn_repair, lambda: self.t("tip_repair"))
+        HoverTooltip(self.res_combo, lambda: self.t("tip_res"))
+        HoverTooltip(self.rt_combo, lambda: self.t("tip_rt"))
+        HoverTooltip(self.upsc_combo, lambda: self.t("tip_upsc"))
+        HoverTooltip(self.fg_combo, lambda: self.t("tip_fg"))
+        HoverTooltip(self.fps_combo, lambda: self.t("tip_fps"))
+        HoverTooltip(self.btn_console, lambda: self.t("tip_console"))
+        HoverTooltip(self.btn_bak, lambda: self.t("tip_bak"))
+        HoverTooltip(self.btn_port, lambda: self.t("tip_port"))
+        HoverTooltip(self.btn_imp, lambda: self.t("tip_imp"))
 
     def make_section(self, parent: tk.Widget) -> tk.LabelFrame:
         lf = tk.LabelFrame(
             parent, bg="#1b2029", fg="#9db4cc", font=("Segoe UI", 10, "bold"),
-            bd=1, relief="groove", padx=12, pady=8,
+            bd=1, relief="groove", padx=12, pady=7,
         )
-        lf.pack(fill="x", pady=5)
+        lf.pack(fill="x", pady=4)
         return lf
 
     def make_btn(self, parent: tk.Widget, color: str, cmd, text: str = "") -> tk.Button:
         return tk.Button(
             parent, text=text, bg=color, fg="#ffffff", activebackground="#3b4354", activeforeground="#ffffff",
-            relief="flat", padx=10, pady=5, font=("Segoe UI", 9, "bold"), cursor="hand2", command=cmd,
+            disabledforeground="#7d8590", relief="flat", padx=9, pady=4,
+            font=("Segoe UI", 9, "bold"), cursor="hand2", command=cmd,
         )
 
     def t(self, key: str) -> str:
-        return STRINGS[self.lang][key]
+        loc = self.locales.get(self.active_lang, {})
+        if key in loc:
+            return loc[key]
+        en_loc = self.locales.get("en", {})
+        if key in en_loc:
+            return en_loc[key]
+        return DEFAULT_EN.get(key, key)
 
-    def toggle_lang(self) -> None:
-        self.lang = "en" if self.lang == "pt" else "pt"
-        self.apply_texts()
+    def set_footer(self, text: str, fg: str = "#9db4cc") -> None:
+        self.footer.config(text=text, fg=fg)
 
-    def _sync_combobox_translations(self) -> None:
-        idx_l = 1 if self.lang == "pt" else 2
-        res_labels = [row[idx_l] for row in RES_OPTIONS]
-        self._res_labels = {row[0]: row[idx_l] for row in RES_OPTIONS}
-        self._res_codes = {row[idx_l]: row[0] for row in RES_OPTIONS}
-        self.res_combo.config(values=res_labels)
-        self.res_var.set(self._res_labels.get(self._cur_res_code, res_labels[0]))
+    def _sync_comboboxes(self) -> None:
+        sys_name = self.locale_names.get(self.os_lang, self.os_lang)
+        lang_entries = [("auto", self.t("auto_lang").format(name=sys_name))]
+        for code in sorted(self.locales.keys(), key=lambda c: (c != "en", self.locale_names.get(c, c))):
+            lang_entries.append((code, self.locale_names.get(code, code)))
+        self._lang_codes = {lbl: code for code, lbl in lang_entries}
+        self._lang_labels = {code: lbl for code, lbl in lang_entries}
+        self.lang_combo.config(values=[lbl for _, lbl in lang_entries])
+        self.lang_var.set(self._lang_labels.get(self.lang_pref, lang_entries[0][1]))
 
-        rt_rows = [r for r in RT_OPTIONS if r[0] != "custom" or self._cur_rt_code == "custom"]
-        rt_labels = [row[idx_l] for row in rt_rows]
-        self._rt_labels = {row[0]: row[idx_l] for row in RT_OPTIONS}
-        self._rt_codes = {row[idx_l]: row[0] for row in RT_OPTIONS}
-        self.rt_combo.config(values=rt_labels)
-        self.rt_var.set(self._rt_labels.get(self._cur_rt_code, rt_labels[0]))
+        res_entries = [(code, self.t(k)) for code, k in RES_KEYS]
+        self._res_codes = {lbl: code for code, lbl in res_entries}
+        self._res_labels = {code: lbl for code, lbl in res_entries}
+        self.res_combo.config(values=[lbl for _, lbl in res_entries])
+        self.res_var.set(self._res_labels.get(self._cur_res_code, res_entries[0][1]))
+
+        rt_rows = [row for row in RT_CHOICE_KEYS if row[0] != "custom" or self._cur_rt_code == "custom"]
+        rt_entries = [(code, self.t(k)) for code, k in rt_rows]
+        self._rt_codes = {lbl: code for code, lbl in rt_entries}
+        self._rt_labels = {code: lbl for code, lbl in rt_entries}
+        self.rt_combo.config(values=[lbl for _, lbl in rt_entries])
+        self.rt_var.set(self._rt_labels.get(self._cur_rt_code, rt_entries[0][1]))
+
+        batch_entries = [
+            (code, self.t(k).format(ram=self.ram_gb, rec=self.rec_batch) if code == "auto" else self.t(k))
+            for code, k in BATCH_CHOICES
+        ]
+        self._batch_codes = {lbl: code for code, lbl in batch_entries}
+        self._batch_labels = {code: lbl for code, lbl in batch_entries}
+        self.batch_combo.config(values=[lbl for _, lbl in batch_entries])
+        self.batch_var.set(self._batch_labels.get(self._cur_batch_code, batch_entries[0][1]))
 
     def apply_texts(self) -> None:
-        self.win.title(self.t("title"))
-        self.lbl_title.config(text=self.t("title"))
+        title = self.t("title").format(root=ROOT.name)
+        self.win.title(title)
+        self.lbl_title.config(text=title)
         self.lbl_sub.config(text=self.t("subtitle"))
-        self.btn_lang.config(text=self.t("lang_btn"))
+        self.lbl_ram_badge.config(text=self.t("ram_badge").format(ram=self.ram_gb))
+        self.lbl_lang.config(text=self.t("lang_lbl"))
+        self.btn_faq.config(text=self.t("faq_btn"))
+
         self.f_env.config(text=self.t("sec_env"))
         self.btn_browse.config(text=self.t("browse"))
-        self.btn_nv.config(text=self.t("fix_nv"))
         self.btn_b3.config(text=self.t("install_b3"))
+
         self.f_pre.config(text=self.t("sec_pre"))
-        self.btn_all.config(text=self.t("btn_all"))
+        self.lbl_batch.config(text=self.t("batch_lbl"))
+        self.btn_pause.config(text=self.t("btn_pause"))
+        self.btn_restart.config(text=self.t("btn_restart"))
         self.btn_unseen.config(text=self.t("btn_unseen"))
+        self.btn_verify.config(text=self.t("btn_verify"))
+        self.btn_repair.config(text=self.t("btn_repair"))
         self.btn_prog.config(text=self.t("btn_prog"))
+
         self.f_play.config(text=self.t("sec_play"))
         self.lbl_res.config(text=self.t("res_lbl"))
         self.lbl_rt.config(text=self.t("rt_lbl"))
@@ -704,29 +1232,79 @@ class LauncherApp:
         self.lbl_fps.config(text=self.t("fps_lbl"))
         self.btn_sx.config(text=self.t("btn_sx"))
         self.btn_ss.config(text=self.t("btn_ss"))
+        self.btn_console.config(text=self.t("btn_console"))
         self.btn_logs.config(text=self.t("btn_logs"))
+
         self.f_save.config(text=self.t("sec_save"))
         self.btn_sm.config(text=self.t("btn_sm"))
         self.btn_bak.config(text=self.t("btn_bak"))
         self.btn_port.config(text=self.t("btn_port"))
         self.btn_imp.config(text=self.t("btn_imp"))
-        self._sync_combobox_translations()
+
+        self._sync_comboboxes()
         self._last_nv_drawn = ""
         self.refresh_env_labels()
+        self.set_footer(self.t("footer_ready"))
+        if self.console_win is not None:
+            self.console_win.refresh_texts()
+
+    def on_lang_selected(self) -> None:
+        code = self._lang_codes.get(self.lang_var.get(), "auto")
+        self.lang_pref = code
+        self.active_lang = self.os_lang if code == "auto" else code
+        self.prefs["language"] = code
+        save_prefs(self.prefs)
+        self.apply_texts()
+
+    def on_batch_change(self) -> None:
+        self._cur_batch_code = self._batch_codes.get(self.batch_var.get(), "auto")
+        self.prefs["batch_size"] = self._cur_batch_code
+        save_prefs(self.prefs)
+
+    def set_language_programmatic(self, code: str) -> None:
+        self.lang_pref = code if (code == "auto" or code in self.available_codes) else "en"
+        self.active_lang = self.os_lang if self.lang_pref == "auto" else self.lang_pref
+        self.apply_texts()
+
+    def open_faq(self) -> None:
+        top = tk.Toplevel(self.win)
+        top.title(self.t("faq_title"))
+        top.geometry("760x560")
+        top.configure(bg="#14171d")
+        txt_wrap = tk.Frame(top, bg="#0d1117", padx=12, pady=12)
+        txt_wrap.pack(fill="both", expand=True, padx=12, pady=12)
+        scroll = ttk.Scrollbar(txt_wrap, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        txt = tk.Text(
+            txt_wrap, bg="#0d1117", fg="#c9d1d9", font=("Segoe UI", 9),
+            wrap="word", yscrollcommand=scroll.set, borderwidth=0, highlightthickness=0,
+        )
+        txt.pack(side="left", fill="both", expand=True)
+        scroll.config(command=txt.yview)
+        txt.insert("1.0", self.t("faq_body"))
+        txt.config(state="disabled")
+        self.make_btn(top, "#2b3240", top.destroy, text="OK").pack(pady=(0, 12))
+
+    def open_console(self, initial_source: str = "play") -> None:
+        if self.console_win is not None:
+            self.console_win.source_var.set(initial_source)
+            self.console_win.force_refresh()
+            self.console_win.top.lift()
+            return
+        self.console_win = ConsoleWindow(self, initial_source=initial_source)
 
     def _active_play_guard(self) -> bool:
         with self._bg_lock:
             comp = self._bg["comp"]
             game = self._bg["game"]
         if game and not comp:
-            messagebox.showwarning(self.t("title"), self.t("in_game_warn"))
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("in_game_warn"))
             return False
         return True
 
     def save_setting_pair(self, key: str, value: str) -> None:
-        if not self._active_play_guard():
-            return
-        write_settings_ini_keys({key: value})
+        if self._active_play_guard():
+            write_settings_ini_keys({key: value})
 
     def on_res_change(self) -> None:
         code = self._res_codes.get(self.res_var.get(), "default")
@@ -759,10 +1337,7 @@ class LauncherApp:
             )
             has_heap = "2048 MiB" in out
             if "0x00AC8497" in out:
-                if has_heap and ("Unlimited" in out or "0xFFFFFFFF" in out):
-                    return "ok"
-                return "warn"
-            # Stock LARP binary (no 0x00AC8497 check in nv-profile)
+                return "ok" if (has_heap and ("Unlimited" in out or "0xFFFFFFFF" in out)) else "warn"
             return "ok_stock" if has_heap else "warn"
         except subprocess.TimeoutExpired:
             return "busy"
@@ -770,17 +1345,15 @@ class LauncherApp:
             return "none"
 
     def _bg_worker_loop(self) -> None:
-        """Background daemon performing all process checks, NvAPI calls, and cache counts."""
         last_nv_check = 0.0
         last_cache_scan = 0.0
         nv_state = "checking"
 
         while not self._closing:
             now = time.monotonic()
-            info, mtime = read_progress_safe()
+            info, mtime = read_json_safe(PROGRESS_JSON)
             comp, game = compiler_or_game_running_fast(info, mtime)
 
-            # Check NVIDIA profile on startup, manual refresh, or every 10s while busy
             if (
                 self._nv_recheck.is_set()
                 or last_nv_check == 0.0
@@ -790,7 +1363,6 @@ class LauncherApp:
                 nv_state = self._run_nv_profile_once()
                 last_nv_check = time.monotonic()
 
-            # Read cache counts cheaply from progress.json during compilation, else scan every 15s
             blobs = None
             dxils = None
             manifest = has_warm_manifest()
@@ -829,10 +1401,17 @@ class LauncherApp:
         else:
             self.lbl_game.config(text=self.t("game_bad"), fg="#f85149")
 
-        if has_blake3():
+        b3_ok = has_blake3()
+        if b3_ok:
             self.lbl_b3.config(text=self.t("b3_ok"), fg="#7ee787")
+            if self._b3_visible is not False:
+                self.btn_b3.grid_remove()
+                self._b3_visible = False
         else:
             self.lbl_b3.config(text=self.t("b3_miss"), fg="#f0883e")
+            if self._b3_visible is not True:
+                self.btn_b3.grid(row=2, column=1, columnspan=2, sticky="e", padx=(8, 0), pady=2)
+                self._b3_visible = True
 
         with self._bg_lock:
             nv_state = self._bg["nv_state"]
@@ -844,14 +1423,19 @@ class LauncherApp:
         self._last_nv_drawn = nv_state
         if nv_state in ("ok", "ok_stock"):
             self.lbl_nv.config(text=self.t("nv_ok" if nv_state == "ok" else "nv_ok_stock"), fg="#7ee787")
+            self.btn_nv.config(text=self.t("reapply_nv"), bg="#2b3240")
         elif nv_state == "warn":
             self.lbl_nv.config(text=self.t("nv_warn"), fg="#f0883e")
+            self.btn_nv.config(text=self.t("fix_nv"), bg="#9a6700")
         elif nv_state == "busy":
             self.lbl_nv.config(text=self.t("nv_busy"), fg="#d29922")
+            self.btn_nv.config(text=self.t("fix_nv"), bg="#2b3240")
         elif nv_state == "none":
             self.lbl_nv.config(text=self.t("nv_none"), fg="#8b949e")
+            self.btn_nv.config(text=self.t("fix_nv"), bg="#2b3240")
         else:
             self.lbl_nv.config(text=self.t("nv_checking"), fg="#9db4cc")
+            self.btn_nv.config(text=self.t("fix_nv"), bg="#2b3240")
 
     def choose_game_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Select GTA VI dump folder (with game_scarlett_master.exe)")
@@ -879,33 +1463,117 @@ class LauncherApp:
     def install_blake3(self) -> None:
         subprocess.Popen(["cmd", "/k", sys.executable, "-m", "pip", "install", "blake3"], cwd=ROOT)
 
-    def run_cmd_file(self, name: str, allow_while_compile: bool = False) -> None:
-        if not allow_while_compile:
-            info, mtime = read_progress_safe()
-            comp, game = compiler_or_game_running_fast(info, mtime)
-            if comp or game:
-                messagebox.showwarning(self.t("title"), self.t("busy_warn"))
-                return
-        p = self.find_file((name,), ("tools", "launcher", name), ("tools", "save-manager", name))
-        if p:
-            subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=p.parent)
+    def _find_compiler_script(self) -> Path | None:
+        return self.find_file(
+            ("run_v123_compiler.py",),
+            ("tools", "pso-precompiler", "run_v123_compiler.py"),
+        )
 
-    def launch_game(self, series_s: bool) -> None:
-        info, mtime = read_progress_safe()
+    def _find_save_ps1(self) -> Path | None:
+        return self.find_file(
+            ("tools", "save-manager", "manage_saves.ps1"),
+            ("manage_saves.ps1",),
+        )
+
+    def launch_compiler_action(self, extra_args: list[str] | None = None) -> bool:
+        info, mtime = read_json_safe(PROGRESS_JSON)
         comp, game = compiler_or_game_running_fast(info, mtime)
         if comp or game:
-            messagebox.showwarning(self.t("title"), self.t("busy_warn"))
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
+            return False
+        script = self._find_compiler_script()
+        if not script:
+            messagebox.showerror(self.t("title").format(root=ROOT.name), self.t("no_compiler_script"))
+            return False
+        EVIDENCE.mkdir(parents=True, exist_ok=True)
+        STOP_REQ.unlink(missing_ok=True)
+        cmd = [
+            sys.executable, str(script), "series-x", "--no-ui",
+            "--exe", str(LARP_EXE), "--batch-size", self._cur_batch_code,
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        log_fp = COMPILER_LOG.open("wb")
+        subprocess.Popen(
+            cmd,
+            cwd=script.parent,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        log_fp.close()
+        return True
+
+    def start_or_resume_all(self) -> None:
+        self.launch_compiler_action()
+
+    def pause_compilation(self) -> None:
+        EVIDENCE.mkdir(parents=True, exist_ok=True)
+        STOP_REQ.write_text("pause\n", encoding="ascii")
+        self.set_footer(self.t("pause_sent"), "#d29922")
+
+    def restart_compilation(self) -> None:
+        info, mtime = read_json_safe(PROGRESS_JSON)
+        comp, game = compiler_or_game_running_fast(info, mtime)
+        if comp or game:
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
             return
-        if series_s and self.upsc_var.get().lower() == "native":
-            if messagebox.askyesno(self.t("title"), self.t("ss_dlaa_warn")):
-                self.upsc_var.set("quality")
-                write_settings_ini_keys({"upscaler_mode": "quality"})
-            else:
-                return
-        cmd_name = "series-s.cmd" if series_s else "series-x.cmd"
-        p = ROOT / cmd_name
-        if p.is_file():
-            subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
+        ans = messagebox.askyesnocancel(self.t("btn_restart"), self.t("restart_msg"))
+        if ans is None:
+            return
+        flags = ["--reset-progress"] if ans else ["--reset-progress", "--wipe-cache"]
+        self.launch_compiler_action(extra_args=flags)
+
+    def verify_cache_async(self) -> None:
+        script = self._find_compiler_script()
+        if not script:
+            messagebox.showerror(self.t("title").format(root=ROOT.name), self.t("no_compiler_script"))
+            return
+        self.set_footer(self.t("footer_verifying"), "#58d8b0")
+
+        def worker() -> None:
+            try:
+                out = subprocess.check_output(
+                    [sys.executable, str(script), "--verify"],
+                    cwd=script.parent, stderr=subprocess.STDOUT, text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=120,
+                )
+                rep = json.loads(out)
+                st_key = {"healthy": "verify_healthy", "needs_repair": "verify_repair"}.get(rep.get("status"), "verify_empty")
+                wm_str = (
+                    f"OK ({rep['warm_manifest_entries']:,} entries, {rep['warm_manifest_bytes'] / (1 << 20):.2f} MiB)"
+                    if rep.get("warm_manifest_exists")
+                    else self.t("man_no")
+                )
+                body = self.t("verify_body").format(
+                    status=self.t(st_key),
+                    ram=rep.get("ram_gb", self.ram_gb),
+                    rec=rep.get("recommended_batch_size", self.rec_batch),
+                    valid_blobs=rep.get("valid_blobs", 0),
+                    blobs_gib=rep.get("blobs_gib", 0.0),
+                    corrupt_blobs=rep.get("corrupt_blobs", 0),
+                    missing=rep.get("missing_deleted_blobs", 0),
+                    valid_dxils=rep.get("valid_dxils", 0),
+                    dxil_gib=rep.get("dxil_gib", 0.0),
+                    corrupt_dxils=rep.get("corrupt_dxils", 0),
+                    wm_state=wm_str,
+                    shaders_bin=rep.get("created_shaders_count", 0),
+                    pipes_bin=rep.get("created_pipelines_count", 0),
+                    drawn=rep.get("drawn_pipelines_count", 0),
+                    quads=rep.get("quad_pipelines_count", 0),
+                    rpf="OK" if rep.get("shaders_rpf_found") else "MISSING",
+                )
+                self._ui_queue.put(("info", self.t("verify_title"), body, False))
+            except Exception as exc:
+                self._ui_queue.put(("info", self.t("verify_title"), str(exc), True))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def repair_cache_action(self) -> None:
+        if not messagebox.askyesno(self.t("btn_repair"), self.t("repair_confirm")):
+            return
+        if self.launch_compiler_action(extra_args=["--repair"]):
+            self.set_footer(self.t("repair_started"), "#58d8b0")
 
     def open_progress_window(self) -> None:
         prog = self.find_file(("show_v123_progress.py",), ("tools", "pso-precompiler", "show_v123_progress.py"))
@@ -919,29 +1587,77 @@ class LauncherApp:
         logs.mkdir(exist_ok=True)
         os.startfile(str(logs))
 
-    def _find_save_ps1(self) -> Path | None:
-        return self.find_file(
-            ("tools", "save-manager", "manage_saves.ps1"),
-            ("manage_saves.ps1",),
-        )
+    def run_cmd_file(self, name: str, allow_while_compile: bool = False) -> None:
+        if not allow_while_compile:
+            info, mtime = read_json_safe(PROGRESS_JSON)
+            comp, game = compiler_or_game_running_fast(info, mtime)
+            if comp or game:
+                messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
+                return
+        p = self.find_file((name,), ("tools", "launcher", name), ("tools", "save-manager", name))
+        if p:
+            subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=p.parent)
 
-    def run_save_action(self, action: str, label: str = "", extra_args: list[str] | None = None) -> None:
+    def launch_game(self, series_s: bool) -> None:
+        info, mtime = read_json_safe(PROGRESS_JSON)
+        comp, game = compiler_or_game_running_fast(info, mtime)
+        if comp or game:
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
+            return
+        if series_s and self.upsc_var.get().lower() == "native":
+            if messagebox.askyesno(self.t("title").format(root=ROOT.name), self.t("ss_dlaa_warn")):
+                self.upsc_var.set("quality")
+                write_settings_ini_keys({"upscaler_mode": "quality"})
+            else:
+                return
+
+        console_label = "Xbox Series S" if series_s else "Xbox Series X"
+        if LAUNCH_PS1.is_file():
+            args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(LAUNCH_PS1)]
+            if series_s:
+                args.append("-SeriesS")
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                args, cwd=ROOT,
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            self._active_game_procs.append(proc)
+            self.set_footer(self.t("footer_playing").format(console=console_label), "#58d8b0")
+
+            def watch_exit() -> None:
+                rc = proc.wait()
+                dt = int(time.monotonic() - t0)
+                dur = f"{dt // 60}m {dt % 60:02d}s"
+                self._ui_queue.put(("game_exit", console_label, f"{rc}|{dur}", rc != 0))
+
+            threading.Thread(target=watch_exit, daemon=True).start()
+        else:
+            p = ROOT / ("series-s.cmd" if series_s else "series-x.cmd")
+            if p.is_file():
+                subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
+
+    def run_save_async(self, action: str, footer_key: str, label: str = "", extra_args: list[str] | None = None, sync_ini: bool = False) -> None:
         ps1 = self._find_save_ps1()
         if not ps1:
             return
-        args = [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(ps1), "-LarpRoot", str(ROOT), "-Action", action,
-        ]
-        if label:
-            args += ["-Label", label]
-        if extra_args:
-            args += extra_args
-        try:
-            out = subprocess.check_output(args, stderr=subprocess.STDOUT, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            messagebox.showinfo(self.t("title"), out.strip()[-700:])
-        except subprocess.CalledProcessError as exc:
-            messagebox.showerror(self.t("title"), (exc.output or str(exc)).strip()[-700:])
+        self.set_footer(self.t(footer_key), "#58d8b0")
+
+        def worker() -> None:
+            args = [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(ps1), "-LarpRoot", str(ROOT), "-Action", action,
+            ]
+            if label:
+                args += ["-Label", label]
+            if extra_args:
+                args += extra_args
+            try:
+                out = subprocess.check_output(args, stderr=subprocess.STDOUT, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                self._ui_queue.put(("save_done" if sync_ini else "info", self.t("sec_save"), out.strip()[-700:], False))
+            except subprocess.CalledProcessError as exc:
+                self._ui_queue.put(("info", self.t("sec_save"), (exc.output or str(exc)).strip()[-700:], True))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def export_portable_zip(self) -> None:
         backups = ROOT / "backups"
@@ -956,36 +1672,61 @@ class LauncherApp:
         )
         if not target:
             return
-        self.run_save_action("export-portable", extra_args=["-OutZip", target])
+        self.run_save_async("export-portable", "footer_exporting", extra_args=["-OutZip", target])
 
     def import_portable_zip(self) -> None:
-        info, mtime = read_progress_safe()
+        info, mtime = read_json_safe(PROGRESS_JSON)
         comp, game = compiler_or_game_running_fast(info, mtime)
         if comp or game:
-            messagebox.showwarning(self.t("title"), self.t("busy_warn"))
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
             return
         backups = ROOT / "backups"
-        initial = str(backups if backups.is_dir() else ROOT)
         chosen = filedialog.askopenfilename(
             title=self.t("btn_imp"),
-            initialdir=initial,
+            initialdir=str(backups if backups.is_dir() else ROOT),
             filetypes=[("ZIP Backup / Portable", "*.zip"), ("All files", "*.*")],
         )
         if not chosen:
             return
-        self.run_save_action("import-portable", extra_args=["-Zip", chosen])
+        self.run_save_async("import-portable", "footer_importing", extra_args=["-Zip", chosen], sync_ini=True)
+
+    def _reload_ini_controls(self) -> None:
         cfg = read_settings_ini()
         self._cur_res_code = cfg.get("resolution", "default")
         self._cur_rt_code = detect_rt_preset(cfg)
         self.upsc_var.set(cfg.get("upscaler_mode", "default"))
         self.fg_var.set(cfg.get("frame_generation", "default"))
         self.fps_var.set(read_fps_cap())
-        self._sync_combobox_translations()
+        self._sync_comboboxes()
+
+    def _drain_ui_queue(self) -> None:
+        while True:
+            try:
+                kind, arg1, arg2, is_err = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "game_exit":
+                rc_s, dur = arg2.split("|", 1)
+                if not is_err:
+                    self.set_footer(self.t("footer_exited_ok").format(console=arg1, dur=dur), "#7ee787")
+                else:
+                    self.set_footer(self.t("footer_exited_err").format(console=arg1, code=rc_s, dur=dur), "#ff7b72")
+                    self.open_console("play")
+            elif kind == "save_done":
+                self._reload_ini_controls()
+                self.set_footer(self.t("footer_ready"))
+                messagebox.showinfo(arg1, arg2)
+            else:
+                self.set_footer(self.t("footer_ready"))
+                if is_err:
+                    messagebox.showerror(arg1, arg2)
+                else:
+                    messagebox.showinfo(arg1, arg2)
 
     def poll_status(self) -> None:
-        """Pure UI-thread update (< 1 ms): zero subprocesses, zero directory scans."""
         if self._closing:
             return
+        self._drain_ui_queue()
         with self._bg_lock:
             comp_running = self._bg["comp"]
             game_running = self._bg["game"]
@@ -998,10 +1739,13 @@ class LauncherApp:
         man = self.t("man_ok") if manifest else self.t("man_no")
         self.lbl_cache.config(text=self.t("cache_line").format(blobs=blobs, dxil=dxils, manifest=man))
 
-        info, _ = read_progress_safe()
+        info, _ = read_json_safe(PROGRESS_JSON)
+        pct = 0.0
+        ph = ""
+        resumable = False
         if info is not None:
             try:
-                ph = info.get("phase", "")
+                ph = str(info.get("phase", ""))
                 tot = max(1, int(info.get("total", 1)))
                 done = int(info.get("done", 0))
                 p_idx = int(info.get("phase_index", 0))
@@ -1019,10 +1763,15 @@ class LauncherApp:
                 if ph == "Concluida":
                     self.bar_pre.config(value=100)
                     self.lbl_pre_status.config(text=self.t("pre_done").format(manifest=man), fg="#7ee787")
+                elif ph == "Pausada" and not comp_running:
+                    resumable = True
+                    self.bar_pre.config(value=pct)
+                    self.lbl_pre_status.config(text=self.t("pre_paused").format(idx=p_idx, tot=p_tot, pct=pct), fg="#d29922")
                 elif comp_running or ph == "Compilando":
                     self.bar_pre.config(value=pct)
                     self.lbl_pre_status.config(text=self.t("pre_run").format(idx=p_idx, tot=p_tot, pct=pct), fg="#58d8b0")
                 else:
+                    resumable = 0 < done < tot
                     self.bar_pre.config(value=pct)
                     self.lbl_pre_status.config(text=f"{self.t('pre_idle')} ({pct:.1f}%)", fg="#e6edf3")
             except Exception:
@@ -1030,13 +1779,38 @@ class LauncherApp:
         else:
             self.lbl_pre_status.config(text=self.t("pre_idle"), fg="#e6edf3")
 
-        play_state = "disabled" if (comp_running or game_running) else "normal"
-        self.btn_sx.config(state=play_state)
-        self.btn_ss.config(state=play_state)
+        if not comp_running and (resumable or (CHECKPOINT_JSON.is_file() and ph != "Concluida" and pct > 0.0)):
+            self.btn_all.config(text=self.t("btn_resume").format(pct=pct))
+        else:
+            self.btn_all.config(text=self.t("btn_all"))
+
+        busy = comp_running or game_running
+        self.btn_all.config(state="disabled" if busy else "normal")
+        self.btn_unseen.config(state="disabled" if busy else "normal")
+        self.btn_restart.config(state="disabled" if busy else "normal")
+        self.btn_repair.config(state="disabled" if busy else "normal")
+        self.btn_pause.config(state="normal" if comp_running else "disabled")
+        self.btn_sx.config(state="disabled" if busy else "normal")
+        self.btn_ss.config(state="disabled" if busy else "normal")
         self.win.after(1500, self.poll_status)
+
+    def on_close(self) -> None:
+        info, mtime = read_json_safe(PROGRESS_JSON)
+        comp, _ = compiler_or_game_running_fast(info, mtime)
+        if comp:
+            ans = messagebox.askyesnocancel(self.t("close_comp_title"), self.t("close_comp_msg"))
+            if ans is None:
+                return
+            if ans is False:
+                EVIDENCE.mkdir(parents=True, exist_ok=True)
+                STOP_REQ.write_text("pause\n", encoding="ascii")
+        self._closing = True
+        self._nv_recheck.set()
+        self.win.destroy()
 
 
 def main() -> int:
+    enable_dpi_awareness()
     win = tk.Tk()
     LauncherApp(win)
     win.mainloop()
