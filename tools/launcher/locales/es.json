@@ -4,8 +4,10 @@
     "name": "Español"
   },
   "title": "LARP {root} | Launcher y Precompilador",
-  "subtitle": "Edición Personal Optimizada • Stock v1.2.4 y Custom v1.2.4.1 • Sin soporte externo",
+  "subtitle": "Edición Personal Optimizada • Stock v1.2.4–v1.2.6 y Custom • Sin soporte externo",
   "ram_badge": "{ram:.0f} GB RAM",
+  "session_idle": "{build} • En espera",
+  "session_running": "▶ JUGANDO: {console} ({build})",
   "lang_lbl": "Idioma:",
   "auto_lang": "Auto (Sistema: {name})",
   "faq_btn": "? Ayuda / FAQ",

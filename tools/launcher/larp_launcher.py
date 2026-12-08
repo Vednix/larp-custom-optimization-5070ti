@@ -75,8 +75,10 @@ SETTINGS_INI = ROOT / "data" / "7952987A" / "settings.ini"
 # Guaranteed English fallback (kept 100% in parity with tools/launcher/locales/en.json)
 DEFAULT_EN: dict[str, str] = {
     "title": "LARP {root} | Launcher & Precompiler",
-    "subtitle": "Personal Optimized Edition • Stock v1.2.4 & Custom v1.2.4.1 • No external support",
+    "subtitle": "Personal Optimized Edition • Stock v1.2.4–v1.2.6 & Custom Builds • No external support",
     "ram_badge": "{ram:.0f} GB RAM",
+    "session_idle": "{build} • Idle",
+    "session_running": "▶ RUNNING: {console} ({build})",
     "lang_lbl": "Language:",
     "auto_lang": "Auto (System: {name})",
     "faq_btn": "? FAQ",
@@ -580,6 +582,31 @@ def has_blake3() -> bool:
         return False
 
 
+def detect_build_tag() -> str:
+    bf = ROOT / "BUILD.txt"
+    if bf.is_file():
+        try:
+            first = bf.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            m = re.search(r"v\d+\.\d+\.\d+(?:\.\d+)?", first, re.I)
+            if m:
+                return m.group(0)
+        except Exception:
+            pass
+    return f"v{ROOT.name}" if ROOT.name[:1].isdigit() else ROOT.name
+
+
+def detect_running_console() -> str:
+    if PLAY_LOG.is_file():
+        try:
+            for line in PLAY_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                m = re.match(r"^\s*console\s+(Xbox Series [XS])", line, re.I)
+                if m:
+                    return m.group(1)
+        except Exception:
+            pass
+    return "LARP"
+
+
 def read_fps_cap() -> str:
     if not OPTIONS_INI.is_file():
         return "60"
@@ -968,6 +995,9 @@ class LauncherApp:
         self.console_win: ConsoleWindow | None = None
         self._active_game_procs: list[subprocess.Popen] = []
         self._click_guards: dict[str, float] = {}
+        self._build_tag = detect_build_tag()
+        self._active_console: str | None = None
+        self._last_session_badge: str = ""
 
         self._configure_theme()
         self.win.geometry("900x860")
@@ -1026,6 +1056,10 @@ class LauncherApp:
 
         right = tk.Frame(hdr, bg="#1b2029")
         right.pack(side="right")
+        self.lbl_session_badge = tk.Label(
+            right, bg="#262d38", fg="#9db4cc", font=("Segoe UI", 8, "bold"), padx=8, pady=4,
+        )
+        self.lbl_session_badge.pack(side="left", padx=(0, 8))
         self.lbl_ram_badge = tk.Label(
             right, bg="#262d38", fg="#7ee787", font=("Segoe UI", 8, "bold"), padx=8, pady=4,
         )
@@ -1197,7 +1231,7 @@ class LauncherApp:
 
         opt_row = tk.Frame(self.f_play, bg="#1b2029")
         opt_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(0, 8))
-        self.high_prio_var = tk.BooleanVar(value=self.prefs.get("high_priority", "1") != "0")
+        self.high_prio_var = tk.BooleanVar(value=self.prefs.get("high_priority", "0") == "1")
         self.chk_high_prio = tk.Checkbutton(
             opt_row, variable=self.high_prio_var, command=self._save_play_toggles,
             bg="#1b2029", fg="#e6edf3", selectcolor="#232a36",
@@ -1333,6 +1367,8 @@ class LauncherApp:
         self.lbl_title.config(text=title)
         self.lbl_sub.config(text=self.t("subtitle"))
         self.lbl_ram_badge.config(text=self.t("ram_badge").format(ram=self.ram_gb))
+        self._last_session_badge = ""
+        self._update_session_badge(False)
         self.lbl_lang.config(text=self.t("lang_lbl"))
         self.btn_faq.config(text=self.t("faq_btn"))
 
@@ -1806,6 +1842,8 @@ class LauncherApp:
                 return
 
         console_label = "Xbox Series S" if series_s else "Xbox Series X"
+        self._active_console = console_label
+        self._update_session_badge(True)
         if LAUNCH_PS1.is_file():
             args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(LAUNCH_PS1)]
             if series_s:
@@ -1926,6 +1964,8 @@ class LauncherApp:
             except queue.Empty:
                 break
             if kind == "game_exit":
+                self._active_console = None
+                self._update_session_badge(False)
                 rc_s, dur = arg2.split("|", 1)
                 if not is_err:
                     self.set_footer(self.t("footer_exited_ok").format(console=arg1, dur=dur), "#7ee787")
@@ -1946,6 +1986,23 @@ class LauncherApp:
                 else:
                     messagebox.showinfo(arg1, arg2)
 
+    def _update_session_badge(self, game_running: bool) -> None:
+        base_title = self.t("title").format(root=ROOT.name)
+        if game_running:
+            cons = self._active_console or detect_running_console()
+            badge = self.t("session_running").format(console=cons, build=self._build_tag)
+            if badge != self._last_session_badge:
+                self._last_session_badge = badge
+                self.lbl_session_badge.config(text=badge, bg="#1e7e52", fg="#ffffff")
+                self.win.title(f"[{cons}] {base_title}")
+        else:
+            self._active_console = None
+            badge = self.t("session_idle").format(build=self._build_tag)
+            if badge != self._last_session_badge:
+                self._last_session_badge = badge
+                self.lbl_session_badge.config(text=badge, bg="#262d38", fg="#9db4cc")
+                self.win.title(base_title)
+
     def poll_status(self) -> None:
         if self._closing:
             return
@@ -1958,6 +2015,7 @@ class LauncherApp:
             manifest = self._bg["manifest"]
             nv_state = self._bg["nv_state"]
 
+        self._update_session_badge(game_running or any(p.poll() is None for p in self._active_game_procs))
         self._draw_nv_label(nv_state)
         man = self.t("man_ok") if manifest else self.t("man_no")
         self.lbl_cache.config(text=self.t("cache_line").format(blobs=blobs, dxil=dxils, manifest=man))
