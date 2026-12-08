@@ -198,6 +198,12 @@ DEFAULT_EN: dict[str, str] = {
     "upsc_lbl": "Upscaler Mode:",
     "fg_lbl": "Frame Gen:",
     "fps_lbl": "Target FPS:",
+    "stream_lbl": "Stream MB:",
+    "ctrl_lbl": "Controls:",
+    "prompts_lbl": "Icons:",
+    "ds_trig_lbl": "PS5 Triggers:",
+    "ds_hap_lbl": "Haptics:",
+    "ds_pad_lbl": "Touchpad:",
     "chk_high_prio": "High CPU Priority (gameplay only)",
     "chk_no_reverb": "CPU Reverb Bypass (LARP_DSP_REVERB=0)",
     "btn_sx": "Play — Xbox Series X",
@@ -587,20 +593,38 @@ def read_fps_cap() -> str:
 
 
 def write_fps_cap(val: str) -> None:
+    write_options_ini_key("frame_rate", val)
+
+
+def read_stream_budget() -> str:
     if not OPTIONS_INI.is_file():
-        OPTIONS_INI.write_text(f"frame_rate = {val}\nstream_budget = default\n", encoding="utf-8")
+        return "default"
+    for line in OPTIONS_INI.read_text(encoding="utf-8", errors="ignore").splitlines():
+        t = re.sub(r"[;#].*$", "", line).strip()
+        if "=" in t:
+            k, v = [x.strip().lower() for x in t.split("=", 1)]
+            if k == "stream_budget" and v:
+                return v
+    return "default"
+
+
+def write_options_ini_key(key: str, val: str) -> None:
+    if not OPTIONS_INI.is_file():
+        d = {"frame_rate": "60", "stream_budget": "default"}
+        d[key] = val
+        OPTIONS_INI.write_text(f"frame_rate = {d['frame_rate']}\nstream_budget = {d['stream_budget']}\n", encoding="utf-8")
         return
     lines = OPTIONS_INI.read_text(encoding="utf-8", errors="ignore").splitlines()
     out = []
     replaced = False
     for line in lines:
-        if re.match(r"^\s*frame_rate\s*=", line, re.I):
-            out.append(f"frame_rate = {val}")
+        if re.match(rf"^\s*{re.escape(key)}\s*=", line, re.I):
+            out.append(f"{key} = {val}")
             replaced = True
         else:
             out.append(line)
     if not replaced:
-        out.append(f"frame_rate = {val}")
+        out.append(f"{key} = {val}")
     tmp = OPTIONS_INI.with_suffix(".ini.tmp")
     tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
     os.replace(tmp, OPTIONS_INI)
@@ -943,10 +967,11 @@ class LauncherApp:
         self._b3_visible: bool | None = None
         self.console_win: ConsoleWindow | None = None
         self._active_game_procs: list[subprocess.Popen] = []
+        self._click_guards: dict[str, float] = {}
 
         self._configure_theme()
-        self.win.geometry("880x810")
-        self.win.minsize(800, 740)
+        self.win.geometry("900x860")
+        self.win.minsize(840, 790)
         self.win.configure(bg="#14171d")
         self.win.resizable(True, True)
         self.win.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1119,11 +1144,59 @@ class LauncherApp:
         self.lbl_fps.pack(side="left", padx=(0, 6))
         self.fps_var = tk.StringVar(value=read_fps_cap())
         self.fps_combo = ttk.Combobox(sub_row, textvariable=self.fps_var, style="Dark.TCombobox", values=("30", "40", "60"), width=5, state="readonly")
-        self.fps_combo.pack(side="left")
+        self.fps_combo.pack(side="left", padx=(0, 14))
         self.fps_combo.bind("<<ComboboxSelected>>", lambda _e: write_fps_cap(self.fps_var.get()))
 
+        self.lbl_stream = tk.Label(sub_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_stream.pack(side="left", padx=(0, 6))
+        sb_cur = read_stream_budget()
+        sb_vals = ("default", "2500", "4000", "6236", "8000")
+        if sb_cur not in sb_vals:
+            sb_vals = sb_vals + (sb_cur,)
+        self.stream_var = tk.StringVar(value=sb_cur)
+        self.stream_combo = ttk.Combobox(sub_row, textvariable=self.stream_var, style="Dark.TCombobox", values=sb_vals, width=8, state="readonly")
+        self.stream_combo.pack(side="left")
+        self.stream_combo.bind("<<ComboboxSelected>>", lambda _e: write_options_ini_key("stream_budget", self.stream_var.get()))
+
+        ctrl_row = tk.Frame(self.f_play, bg="#1b2029")
+        ctrl_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self.lbl_ctrl = tk.Label(ctrl_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_ctrl.pack(side="left", padx=(0, 4))
+        self.ctrl_var = tk.StringVar(value=self.prefs.get("controls", "auto"))
+        self.ctrl_combo = ttk.Combobox(ctrl_row, textvariable=self.ctrl_var, style="Dark.TCombobox", values=("auto", "pad", "mnk"), width=6, state="readonly")
+        self.ctrl_combo.pack(side="left", padx=(0, 10))
+        self.ctrl_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_play_toggles())
+
+        self.lbl_prompts = tk.Label(ctrl_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_prompts.pack(side="left", padx=(0, 4))
+        self.prompts_var = tk.StringVar(value=self.prefs.get("prompts", "auto"))
+        self.prompts_combo = ttk.Combobox(ctrl_row, textvariable=self.prompts_var, style="Dark.TCombobox", values=("auto", "playstation", "xbox", "keys"), width=10, state="readonly")
+        self.prompts_combo.pack(side="left", padx=(0, 10))
+        self.prompts_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_play_toggles())
+
+        self.lbl_ds_trig = tk.Label(ctrl_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_ds_trig.pack(side="left", padx=(0, 4))
+        self.ds_trig_var = tk.StringVar(value=self.prefs.get("ds_triggers", "off"))
+        self.ds_trig_combo = ttk.Combobox(ctrl_row, textvariable=self.ds_trig_var, style="Dark.TCombobox", values=("off", "weak", "medium", "strong"), width=7, state="readonly")
+        self.ds_trig_combo.pack(side="left", padx=(0, 10))
+        self.ds_trig_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_play_toggles())
+
+        self.lbl_ds_hap = tk.Label(ctrl_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_ds_hap.pack(side="left", padx=(0, 4))
+        self.ds_hap_var = tk.StringVar(value=self.prefs.get("ds_haptics", "auto"))
+        self.ds_hap_combo = ttk.Combobox(ctrl_row, textvariable=self.ds_hap_var, style="Dark.TCombobox", values=("auto", "on", "off"), width=5, state="readonly")
+        self.ds_hap_combo.pack(side="left", padx=(0, 10))
+        self.ds_hap_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_play_toggles())
+
+        self.lbl_ds_pad = tk.Label(ctrl_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_ds_pad.pack(side="left", padx=(0, 4))
+        self.ds_pad_var = tk.StringVar(value=self.prefs.get("ds_touchpad", "auto"))
+        self.ds_pad_combo = ttk.Combobox(ctrl_row, textvariable=self.ds_pad_var, style="Dark.TCombobox", values=("auto", "map", "split", "off"), width=5, state="readonly")
+        self.ds_pad_combo.pack(side="left")
+        self.ds_pad_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_play_toggles())
+
         opt_row = tk.Frame(self.f_play, bg="#1b2029")
-        opt_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        opt_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(0, 8))
         self.high_prio_var = tk.BooleanVar(value=self.prefs.get("high_priority", "1") != "0")
         self.chk_high_prio = tk.Checkbutton(
             opt_row, variable=self.high_prio_var, command=self._save_play_toggles,
@@ -1140,7 +1213,7 @@ class LauncherApp:
         self.chk_no_reverb.pack(side="left")
 
         pl_row = tk.Frame(self.f_play, bg="#1b2029")
-        pl_row.grid(row=4, column=0, columnspan=4, sticky="ew")
+        pl_row.grid(row=5, column=0, columnspan=4, sticky="ew")
         self.btn_sx = self.make_btn(pl_row, "#238636", lambda: self.launch_game(False))
         self.btn_sx.pack(side="left", padx=(0, 8))
         self.btn_ss = self.make_btn(pl_row, "#2ea043", lambda: self.launch_game(True))
@@ -1283,6 +1356,12 @@ class LauncherApp:
         self.lbl_upsc.config(text=self.t("upsc_lbl"))
         self.lbl_fg.config(text=self.t("fg_lbl"))
         self.lbl_fps.config(text=self.t("fps_lbl"))
+        self.lbl_stream.config(text=self.t("stream_lbl"))
+        self.lbl_ctrl.config(text=self.t("ctrl_lbl"))
+        self.lbl_prompts.config(text=self.t("prompts_lbl"))
+        self.lbl_ds_trig.config(text=self.t("ds_trig_lbl"))
+        self.lbl_ds_hap.config(text=self.t("ds_hap_lbl"))
+        self.lbl_ds_pad.config(text=self.t("ds_pad_lbl"))
         self.chk_high_prio.config(text=self.t("chk_high_prio"))
         self.chk_no_reverb.config(text=self.t("chk_no_reverb"))
         self.btn_sx.config(text=self.t("btn_sx"))
@@ -1555,7 +1634,17 @@ class LauncherApp:
             ("manage_saves.ps1",),
         )
 
+    def _debounce(self, key: str, cooldown_s: float = 2.0) -> bool:
+        """Returns True if action is allowed; False if clicked again inside cooldown window."""
+        now = time.monotonic()
+        if now < self._click_guards.get(key, 0.0):
+            return False
+        self._click_guards[key] = now + cooldown_s
+        return True
+
     def launch_compiler_action(self, extra_args: list[str] | None = None) -> bool:
+        if not self._debounce("compile", 2.5):
+            return False
         info, mtime = read_json_safe(PROGRESS_JSON)
         comp, game = compiler_or_game_running_fast(info, mtime)
         if comp or game:
@@ -1612,6 +1701,8 @@ class LauncherApp:
         self.launch_compiler_action(extra_args=flags)
 
     def verify_cache_async(self) -> None:
+        if not self._debounce("verify", 2.0):
+            return
         script = self._find_compiler_script()
         if not script:
             messagebox.showerror(self.t("title").format(root=ROOT.name), self.t("no_compiler_script"))
@@ -1688,9 +1779,20 @@ class LauncherApp:
     def _save_play_toggles(self) -> None:
         self.prefs["high_priority"] = "1" if self.high_prio_var.get() else "0"
         self.prefs["no_reverb"] = "1" if self.no_reverb_var.get() else "0"
+        self.prefs["controls"] = self.ctrl_var.get()
+        self.prefs["prompts"] = self.prompts_var.get()
+        self.prefs["ds_triggers"] = self.ds_trig_var.get()
+        self.prefs["ds_haptics"] = self.ds_hap_var.get()
+        self.prefs["ds_touchpad"] = self.ds_pad_var.get()
         save_prefs(self.prefs)
 
     def launch_game(self, series_s: bool) -> None:
+        if not self._debounce("launch_game", 3.0):
+            return
+        self._active_game_procs = [p for p in self._active_game_procs if p.poll() is None]
+        if self._active_game_procs:
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
+            return
         info, mtime = read_json_safe(PROGRESS_JSON)
         comp, game = compiler_or_game_running_fast(info, mtime)
         if comp or game:
@@ -1712,6 +1814,13 @@ class LauncherApp:
                 args.append("-HighPriority")
             if self.no_reverb_var.get():
                 args.append("-NoReverb")
+            args.extend([
+                "-Controls", self.ctrl_var.get(),
+                "-Prompts", self.prompts_var.get(),
+                "-DsTriggers", self.ds_trig_var.get(),
+                "-DsHaptics", self.ds_hap_var.get(),
+                "-DsTouchpad", self.ds_pad_var.get(),
+            ])
             t0 = time.monotonic()
             proc = subprocess.Popen(
                 args, cwd=ROOT,
@@ -1733,6 +1842,8 @@ class LauncherApp:
                 subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
 
     def open_save_manager(self) -> None:
+        if not self._debounce("save_manager", 1.5):
+            return
         gui = self.find_file(("tools", "save-manager", "manage_saves_gui.py"), ("manage_saves_gui.py",))
         if gui:
             py = Path(sys.executable)
@@ -1744,6 +1855,8 @@ class LauncherApp:
         self.run_cmd_file("Manage-Saves.cmd", allow_while_compile=True)
 
     def run_save_async(self, action: str, footer_key: str, label: str = "", extra_args: list[str] | None = None, sync_ini: bool = False) -> None:
+        if not self._debounce(f"save_{action}", 2.0):
+            return
         ps1 = self._find_save_ps1()
         if not ps1:
             return

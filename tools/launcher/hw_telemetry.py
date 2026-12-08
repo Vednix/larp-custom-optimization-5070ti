@@ -4,9 +4,9 @@ Runs silently alongside larp.exe (stops automatically when --pid exits) and writ
   timestamp,gpu_temp_c,gpu_clock_mhz,mem_clock_mhz,gpu_power_w,gpu_util_pct,vram_used_mb,cpu_util_pct,cpu_eff_mhz,cpu_temp_c
 
 Sources (zero pip dependencies, Windows stdlib + ctypes only):
-- GPU: nvidia-smi (temperature, core/mem clock, power, utilization, VRAM)
+- GPU: direct in-process NVML (nvml.dll, zero subprocess spawn!) with nvidia-smi fallback
 - CPU util & effective MHz: Win32 PDH English counters (works on PT-BR / any OS locale)
-- CPU temp: auto-reads LibreHardwareMonitor / OpenHardwareMonitor WMI or HWiNFO64 Shared Memory if running
+- CPU temp: auto-reads HWiNFO64 Shared Memory if running
 """
 
 from __future__ import annotations
@@ -47,6 +47,97 @@ def pid_alive(pid: int) -> bool:
         return False
     finally:
         k32.CloseHandle(h)
+
+
+# ---------------- Direct in-process NVML (zero process spawn!) ----------------
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class NvmlGpuMonitor:
+    """In-process NVML reader via nvml.dll (zero process spawn overhead per sample)."""
+
+    def __init__(self) -> None:
+        self.lib = None
+        self.dev = ctypes.c_void_p()
+        if os.name != "nt":
+            return
+        candidates = [
+            "nvml.dll",
+            r"C:\Windows\System32\nvml.dll",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        ]
+        for cand in candidates:
+            try:
+                lib = ctypes.WinDLL(cand)
+                if lib.nvmlInit_v2() == 0:
+                    dev = ctypes.c_void_p()
+                    if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(0), ctypes.byref(dev)) == 0:
+                        self.lib = lib
+                        self.dev = dev
+                        return
+                    lib.nvmlShutdown()
+            except Exception:
+                continue
+
+    def sample(self) -> list[str]:
+        if self.lib is None:
+            return _sample_nvidia_smi_fallback()
+        try:
+            temp = ctypes.c_uint(0)
+            gr_clk = ctypes.c_uint(0)
+            mem_clk = ctypes.c_uint(0)
+            pwr_mw = ctypes.c_uint(0)
+            util = _NvmlUtilization()
+            mem = _NvmlMemory()
+
+            t_s = f"{temp.value}" if self.lib.nvmlDeviceGetTemperature(self.dev, ctypes.c_uint(0), ctypes.byref(temp)) == 0 else ""
+            g_s = f"{gr_clk.value}" if self.lib.nvmlDeviceGetClockInfo(self.dev, ctypes.c_uint(0), ctypes.byref(gr_clk)) == 0 else ""
+            m_s = f"{mem_clk.value}" if self.lib.nvmlDeviceGetClockInfo(self.dev, ctypes.c_uint(2), ctypes.byref(mem_clk)) == 0 else ""
+            p_s = f"{pwr_mw.value / 1000.0:.2f}" if self.lib.nvmlDeviceGetPowerUsage(self.dev, ctypes.byref(pwr_mw)) == 0 else ""
+            u_s = f"{util.gpu}" if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(util)) == 0 else ""
+            v_s = f"{int(mem.used // (1024 * 1024))}" if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(mem)) == 0 else ""
+            return [t_s, g_s, m_s, p_s, u_s, v_s]
+        except Exception:
+            return ["", "", "", "", "", ""]
+
+    def close(self) -> None:
+        if self.lib is not None:
+            try:
+                self.lib.nvmlShutdown()
+            except Exception:
+                pass
+            self.lib = None
+
+
+def _sample_nvidia_smi_fallback() -> list[str]:
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=temperature.gpu,clocks.gr,clocks.mem,power.draw,utilization.gpu,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=3,
+            creationflags=flags,
+        ).strip()
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        if len(parts) == 6:
+            return parts
+    except Exception:
+        pass
+    return ["", "", "", "", "", ""]
 
 
 # ---------------- PDH English CPU counters ----------------
@@ -137,17 +228,12 @@ def read_hwinfo_cpu_temp() -> float | None:
     if os.name != "nt":
         return None
     try:
-        # Open existing shared memory mapping read-only
         mm = mmap.mmap(-1, 64, tagname="Global\\HWiNFO_SENS_SM2", access=mmap.ACCESS_READ)
     except Exception:
         return None
     try:
-        # Header: dwSignature(4) dwVersion(4) dwRevision(4) poll_time(8)
-        # dwOffsetOfSensorSection(4) dwSizeOfSensorElement(4) dwNumSensorElements(4)
-        # dwOffsetOfReadingSection(4) dwSizeOfReadingElement(4) dwNumReadingElements(4)
         hdr = struct.unpack_from("<IIIqIIIIII", mm, 0)
-        sig = hdr[0]
-        if sig != 0x53695748:  # 'HWiS'
+        if hdr[0] != 0x53695748:  # 'HWiS'
             return None
         off_read, sz_read, num_read = hdr[7], hdr[8], hdr[9]
         total_size = off_read + sz_read * num_read
@@ -156,9 +242,8 @@ def read_hwinfo_cpu_temp() -> float | None:
         best = None
         for i in range(num_read):
             base = off_read + i * sz_read
-            # tReading(4), dwSensorIndex(4), dwReadingID(4), szLabelOrig(128), szLabelUser(128), szUnit(16), Value(8)
             t_read = struct.unpack_from("<I", mm, base)[0]
-            if t_read != 1:  # SENSOR_TYPE_TEMP == 1
+            if t_read != 1:
                 continue
             label = mm[base + 12 : base + 140].split(b"\x00", 1)[0].decode("latin-1", errors="ignore").lower()
             val = struct.unpack_from("<d", mm, base + 284)[0]
@@ -178,31 +263,6 @@ def read_hwinfo_cpu_temp() -> float | None:
             pass
 
 
-# ---------------- NVIDIA GPU via nvidia-smi ----------------
-
-def sample_nvidia_gpu() -> list[str]:
-    """Returns [gpu_temp_c, gpu_clock_mhz, mem_clock_mhz, gpu_power_w, gpu_util_pct, vram_used_mb]."""
-    try:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=temperature.gpu,clocks.gr,clocks.mem,power.draw,utilization.gpu,memory.used",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-            timeout=3,
-            creationflags=flags,
-        ).strip()
-        first = out.splitlines()[0]
-        parts = [p.strip() for p in first.split(",")]
-        if len(parts) == 6:
-            return parts
-    except Exception:
-        pass
-    return ["", "", "", "", "", ""]
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description="Lightweight CPU/GPU telemetry logger for LARP sessions.")
     ap.add_argument("--pid", type=int, default=0, help="Target process PID to watch (exits when PID exits).")
@@ -213,6 +273,7 @@ def main() -> None:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    gpu_mon = NvmlGpuMonitor()
     cpu_mon = CpuPdhMonitor()
 
     header = "timestamp,gpu_temp_c,gpu_clock_mhz,mem_clock_mhz,gpu_power_w,gpu_util_pct,vram_used_mb,cpu_util_pct,cpu_eff_mhz,cpu_temp_c\n"
@@ -221,7 +282,7 @@ def main() -> None:
             fp.write(header)
             if args.once:
                 time.sleep(0.35)
-                gpu = sample_nvidia_gpu()
+                gpu = gpu_mon.sample()
                 cu, cmhz = cpu_mon.sample()
                 ctemp = read_hwinfo_cpu_temp()
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -230,17 +291,15 @@ def main() -> None:
                 )
                 return
 
-            # Wait briefly so PDH has a valid delta on first sample
             time.sleep(1.0)
             while pid_alive(args.pid):
-                gpu = sample_nvidia_gpu()
+                gpu = gpu_mon.sample()
                 cu, cmhz = cpu_mon.sample()
                 ctemp = read_hwinfo_cpu_temp()
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 fp.write(
                     f"{ts},{','.join(gpu)},{'' if cu is None else cu},{'' if cmhz is None else int(cmhz)},{'' if ctemp is None else ctemp}\n"
                 )
-                # Sleep in 1s chunks so we exit promptly when game closes
                 slept = 0.0
                 while slept < args.interval:
                     if args.pid > 0 and not pid_alive(args.pid):
@@ -249,6 +308,7 @@ def main() -> None:
                     time.sleep(step)
                     slept += step
     finally:
+        gpu_mon.close()
         cpu_mon.close()
 
 

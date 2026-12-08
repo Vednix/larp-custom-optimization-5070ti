@@ -232,21 +232,49 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let mut asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
     }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
+    if own == 0 || asked == own {
         return;
+    }
+    if asked > own {
+        if from != BUDGET_ASKED {
+            return;
+        }
+        // Allow explicit --stream-budget to raise the title's budget (e.g. Series S 3977 MB -> 6236 MB),
+        // bounded safely by the reserved virtual arena and the adapter's physical memory headroom.
+        let arena_bytes = ARENA[1].load(Relaxed) as u64;
+        let mut cap = arena_bytes.saturating_sub(256 << 20);
+        if physical > (2 << 30) {
+            cap = cap.min(physical.saturating_sub(2 << 30));
+        }
+        cap &= !0xFFFF;
+        if cap <= own {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                arena_mb = arena_bytes >> 20,
+                "streamed memory: cannot raise budget above title's {} MB (arena/card headroom cap is {} MB)",
+                own >> 20,
+                cap >> 20
+            );
+            return;
+        }
+        if asked > cap {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                clamped_mb = cap >> 20,
+                "streamed memory: clamping requested --stream-budget {} MB to safe headroom {} MB",
+                asked >> 20,
+                cap >> 20
+            );
+            asked = cap;
+        }
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -264,8 +292,10 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let verb = if asked > own { "raised" } else { "lowered" };
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget {} from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        verb,
         own >> 20,
         asked >> 20,
         source,

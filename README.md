@@ -1,9 +1,9 @@
-# LARP — Personal Optimized Edition (`v1.2.4.2`)
+# LARP — Personal Optimized Edition (`v1.2.4.3`)
 
 **English** · **[Português (BR)](README.pt-BR.md)** · **[Original LARP v1.2.4 README](readme.larp.md)**
 
 > [!NOTE]
-> **Personal Windows NVIDIA build** tuned for `Ryzen 7 5700X` + `RTX 5070 Ti 16 GB` + `64 GB RAM` + `Windows 11`. Includes a multilingual GUI Launcher, 10-phase offline shader precompiler, NVIDIA cache fix, and Save Manager. **No support guarantee** for third-party or AMD/Intel setups.
+> **Personal Windows NVIDIA build** tuned for `Ryzen 7 5700X` + `RTX 5070 Ti 16 GB` + `64 GB RAM` + `Windows 11`. Includes a multilingual GUI Launcher (with DualSense/controller controls & High CPU Priority), graphical Save & Checkpoint Manager, 10-phase offline shader precompiler, NVML hardware telemetry, and NVIDIA cache fix. **No support guarantee** for third-party or AMD/Intel setups.
 
 ---
 
@@ -15,8 +15,13 @@ Download **Python 3.10+ (Windows installer 64-bit)** from [python.org](https://w
 - **Use 64-bit**, not 32-bit.
 
 ### Step 2 — Download & Extract
-Download `larp-v1.2.4.2-personal-edition-windows.zip` from the **Releases** page and extract it to a clean folder (example: `D:\Games\GTA6\larp-1.2.4.2\`).
+Download `larp-v1.2.4.3-personal-edition-windows.zip` from the **Releases** page and extract it to a clean folder (example: `D:\Games\GTA6\larp-1.2.4.3\`).
 - Keep each LARP version in its own folder (`cache\` and `data\` stay isolated inside it).
+
+> [!TIP]
+> **Upgrading from an older version?**
+> - **From `v1.2.4.1` or `v1.2.4.2` (this fork):** **No shader recompilation needed!** Close the game, create a Quick Backup first, and extract `v1.2.4.3` over your existing folder (replacing `bin\`, `tools\`, `locales\`, `*.cmd`, `*.py`). Your `data\` (saves/settings) and `cache\` (245k `.blob`s) stay 100% intact (only the first boot takes ~15 s to re-seal `warm-manifest-v1.bin`).
+> - **From stock `v1.2.4` or `v1.2.3.x`:** Start in a **fresh folder**, transfer saves via **`Manage-Saves.cmd`** (*Export Portable `.zip`* → *Import `.zip`*), and run the 10-phase precompiler once.
 
 ### Step 3 — Open `Larp-Launcher.cmd`
 Double-click **`Larp-Launcher.cmd`** inside the extracted folder.
@@ -61,12 +66,11 @@ Choose **Play — Xbox Series X** (recommended for RTX 5070 Ti) or **Play — Xb
 
 ---
 
-## Saves & Moving to Another PC
+## Saves, Checkpoints & Moving to Another PC
 
-Use Section 4 in **`Larp-Launcher.cmd`** or open **`Manage-Saves.cmd`**:
-- **Quick Backup:** saves a timestamped snapshot in `backups\`.
-- **Export Portable `.zip`:** packages your saves + F10 settings + controls to transfer to another PC.
-- **Import `.zip`:** automatically creates a safety backup first and keeps the target PC's `game-dir.txt` intact.
+Open the new dark-mode **Save & Checkpoint Manager GUI** via Section 4 in **`Larp-Launcher.cmd`** or by double-clicking **`Manage-Saves.cmd`**:
+- **1-Click Checkpoints:** Create a named checkpoint before experimenting/messing around and roll back in 1 click (*Saves Only* by default, keeping your F10 settings untouched, with an automatic safety backup first).
+- **Export / Import Portable `.zip`:** Transfer saves + F10 settings + controls to another PC while preserving the target PC's `game-dir.txt`.
 
 ---
 
@@ -81,7 +85,11 @@ Use Section 4 in **`Larp-Launcher.cmd`** or open **`Manage-Saves.cmd`**:
 - **CPU hot-paths ([PR #1448](https://github.com/larpcity/larp/pull/1448), [PR #1557](https://github.com/larpcity/larp/pull/1557), [PR #1230](https://github.com/larpcity/larp/pull/1230)):** zero-alloc `execute_own`, redundant backbuffer barrier elision, fixed-function state deduplication, and empty command list skipping.
 - **Memory / VRAM / Saves ([PR #2014](https://github.com/larpcity/larp/pull/2014), [PR #1716](https://github.com/larpcity/larp/pull/1716), [PR #1717](https://github.com/larpcity/larp/pull/1717), [PR #1760](https://github.com/larpcity/larp/pull/1760), [PR #2537](https://github.com/larpcity/larp/pull/2537)):** shared heaps for small GPU-owned copies, cache-line coalesced detile/tile, VRAM stability, big-block realloc safety, and XGameSave crash-recovery.
 
-### Always-On Custom Improvements in `v1.2.4.2`
+### Always-On Custom Improvements in `v1.2.4.3`
+- **New in `v1.2.4.3` (zero shader-cache invalidation vs `v1.2.4.2`):**
+  - 8 upstream CPU/perf patches: world `lod_scale` frame hold ([PR #1937](https://github.com/larpcity/larp/pull/1937)), opt-in CPU reverb bypass `LARP_DSP_REVERB=0` ([PR #2023](https://github.com/larpcity/larp/pull/2023)), zero-scratch `copyback` ([PR #2226](https://github.com/larpcity/larp/pull/2226)) and `bufobj` ([PR #2338](https://github.com/larpcity/larp/pull/2338)), in-place draw range compaction, `dstorage` buffer retention, and lock-free `hle/files` drive mask.
+  - **`--stream-budget` raise support** (`pager.rs`): explicit `stream_budget` values (e.g. `6236` or `8000` MB on 16 GB GPUs) can now also **raise** Series S above its `3,977 MB` console cap (safely bounded by virtual arena & VRAM headroom).
+  - **Launcher & UX:** dark-mode GUI Save & Checkpoint Manager (`manage_saves_gui.py`), PS5 DualSense controls (Adaptive Triggers `off`/`weak`/`medium`/`strong` without disabling haptics/touchpad/lightbar), High CPU Priority toggle (gameplay only), button double-click debounce, and zero-spawn NVML + PDH 5-second hardware telemetry (`logs\sessions\*-hw.csv`).
 - **CPU:** Lock-free `TRACK_TLS` (512) / `SHADOW_TLS` (64) in `subrender.rs`, `HostList::stated_many`, `HostList::keep_pair`, and read-first TTAS in `pipeline::bound()`.
 - **GPU / Visuals / VRAM:** GPU settle before rebuild allocations ([PR #2785](https://github.com/larpcity/larp/pull/2785)), NVIDIA black/flickering mesh fix ([Issue #433](https://github.com/larpcity/larp/issues/433) / [PR #2811](https://github.com/larpcity/larp/pull/2811)), wave32 tiled shadow fixes ([PR #2549](https://github.com/larpcity/larp/pull/2549) + [PR #2586](https://github.com/larpcity/larp/pull/2586)), DLSS/NIS sanitization ([PR #2111](https://github.com/larpcity/larp/pull/2111), [PR #1416](https://github.com/larpcity/larp/pull/1416), [PR #1558](https://github.com/larpcity/larp/pull/1558)), guaranteed pipeline cache save ([PR #2514](https://github.com/larpcity/larp/pull/2514)), and stability fixes ([PR #709](https://github.com/larpcity/larp/pull/709), [PR #2288](https://github.com/larpcity/larp/pull/2288)).
 - **NVIDIA 4 GB Cache Cap ([Issue #2512](https://github.com/larpcity/larp/issues/2512)):** NvAPI `0x00AC8497` check + 1-click `nv-profile --mb 2048 --cache-unlimited` (`Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd`).
@@ -131,7 +139,8 @@ Reverse-engineering `shaders.rpf` (`tools/pso-precompiler/inspect_rpf9_pso.py`) 
 | **`v1.1.12` / `v1.2.0`** | `29` / `8` crash lines | Early organic catalogs (`19,064` shaders / `88,744` PSOs); `1,175 s` cold compile without warm manifest. |
 | **`v1.2.3` / `v1.2.3.1`** | `100%` `.blob` hit (`564/564`), 1 crash in 5h run | First 7-phase offline precompiler (`160,496` `.blob`s); exposed NVIDIA 4 GB cache eviction stalls (`1.6–3.3 s`). |
 | **`v1.2.4.1`** | `0` crashes, `0` dropped PSOs | 10-phase precompiler (`231,500+` `.blob`s, `warm-manifest` `94.5k`); initial 10-flag `launch.ps1` regressed `8k–13k` draws to `< 20 FPS`. |
-| **`v1.2.4.2` (Current)** | **`0` crashes, `0` warns, `0` dropped PSOs** | Clean `launch.ps1` (`10–17%` faster CPU `prep` than `1.2.3.1`), reverted [PR #2650](https://github.com/larpcity/larp/pull/2650) FG warping, `-1.5 GB` VRAM, PS09/multi-scope/`observed_le`/`blake3` fixes. |
+| **`v1.2.4.2`** | `0` crashes, `0` warns, `0` dropped PSOs | Clean `launch.ps1` (`10–17%` faster CPU `prep` than `1.2.3.1`), reverted [PR #2650](https://github.com/larpcity/larp/pull/2650) FG warping, `-1.5 GB` VRAM, PS09/multi-scope/`observed_le`/`blake3` fixes. |
+| **`v1.2.4.3` (Current)** | **`0` crashes, `0` warns, `0` dropped PSOs** | 8 upstream CPU commits (`+11.5%` FPS & `-31.7%` CPU `prep` in heavy `10k+` draw scenes on SX), Series S `stream_budget` raise support, GUI Save Manager, DualSense controls, High Priority, and NVML HW telemetry. |
 
 ### FAQ: "Is It CPU-Bound?" (Why Are Both CPU % and GPU % Below 100%?)
 **Yes — critical-path CPU-bound (2–4 main threads), not all-core CPU-bound.**
@@ -146,6 +155,6 @@ Reverse-engineering `shaders.rpf` (`tools/pso-precompiler/inspect_rpf9_pso.py`) 
 This personal build builds directly on **[`larpcity/larp`](https://github.com/larpcity/larp)** maintainers and community contributors:
 
 - **Issues:** [larpcity/larp#433](https://github.com/larpcity/larp/issues/433) (NVIDIA stale user-data), [larpcity/larp#1811](https://github.com/larpcity/larp/issues/1811) (>2/3 render scale reflection artifacts), [larpcity/larp#2512](https://github.com/larpcity/larp/issues/2512) (NVIDIA 4 GB global shader cache cap).
-- **Pull Requests:** [larpcity/larp#709](https://github.com/larpcity/larp/pull/709), [larpcity/larp#1230](https://github.com/larpcity/larp/pull/1230), [larpcity/larp#1416](https://github.com/larpcity/larp/pull/1416), [larpcity/larp#1448](https://github.com/larpcity/larp/pull/1448), [larpcity/larp#1557](https://github.com/larpcity/larp/pull/1557), [larpcity/larp#1558](https://github.com/larpcity/larp/pull/1558), [larpcity/larp#1716](https://github.com/larpcity/larp/pull/1716), [larpcity/larp#1717](https://github.com/larpcity/larp/pull/1717), [larpcity/larp#1760](https://github.com/larpcity/larp/pull/1760), [larpcity/larp#2007](https://github.com/larpcity/larp/pull/2007), [larpcity/larp#2014](https://github.com/larpcity/larp/pull/2014), [larpcity/larp#2111](https://github.com/larpcity/larp/pull/2111), [larpcity/larp#2233](https://github.com/larpcity/larp/pull/2233), [larpcity/larp#2288](https://github.com/larpcity/larp/pull/2288), [larpcity/larp#2514](https://github.com/larpcity/larp/pull/2514), [larpcity/larp#2537](https://github.com/larpcity/larp/pull/2537), [larpcity/larp#2549](https://github.com/larpcity/larp/pull/2549), [larpcity/larp#2586](https://github.com/larpcity/larp/pull/2586), [larpcity/larp#2650](https://github.com/larpcity/larp/pull/2650) *(tested & reverted)*, [larpcity/larp#2673](https://github.com/larpcity/larp/pull/2673), [larpcity/larp#2785](https://github.com/larpcity/larp/pull/2785), [larpcity/larp#2811](https://github.com/larpcity/larp/pull/2811), [larpcity/larp#2813](https://github.com/larpcity/larp/pull/2813).
+- **Pull Requests:** [larpcity/larp#709](https://github.com/larpcity/larp/pull/709), [larpcity/larp#1230](https://github.com/larpcity/larp/pull/1230), [larpcity/larp#1416](https://github.com/larpcity/larp/pull/1416), [larpcity/larp#1448](https://github.com/larpcity/larp/pull/1448), [larpcity/larp#1557](https://github.com/larpcity/larp/pull/1557), [larpcity/larp#1558](https://github.com/larpcity/larp/pull/1558), [larpcity/larp#1716](https://github.com/larpcity/larp/pull/1716), [larpcity/larp#1717](https://github.com/larpcity/larp/pull/1717), [larpcity/larp#1760](https://github.com/larpcity/larp/pull/1760), [larpcity/larp#1937](https://github.com/larpcity/larp/pull/1937), [larpcity/larp#2007](https://github.com/larpcity/larp/pull/2007), [larpcity/larp#2014](https://github.com/larpcity/larp/pull/2014), [larpcity/larp#2023](https://github.com/larpcity/larp/pull/2023), [larpcity/larp#2111](https://github.com/larpcity/larp/pull/2111), [larpcity/larp#2226](https://github.com/larpcity/larp/pull/2226), [larpcity/larp#2233](https://github.com/larpcity/larp/pull/2233), [larpcity/larp#2288](https://github.com/larpcity/larp/pull/2288), [larpcity/larp#2338](https://github.com/larpcity/larp/pull/2338), [larpcity/larp#2514](https://github.com/larpcity/larp/pull/2514), [larpcity/larp#2537](https://github.com/larpcity/larp/pull/2537), [larpcity/larp#2549](https://github.com/larpcity/larp/pull/2549), [larpcity/larp#2586](https://github.com/larpcity/larp/pull/2586), [larpcity/larp#2650](https://github.com/larpcity/larp/pull/2650) *(tested & reverted)*, [larpcity/larp#2673](https://github.com/larpcity/larp/pull/2673), [larpcity/larp#2785](https://github.com/larpcity/larp/pull/2785), [larpcity/larp#2811](https://github.com/larpcity/larp/pull/2811), [larpcity/larp#2813](https://github.com/larpcity/larp/pull/2813).
 
 </details>
