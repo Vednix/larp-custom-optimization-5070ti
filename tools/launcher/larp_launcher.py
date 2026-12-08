@@ -1135,7 +1135,7 @@ class LauncherApp:
         self.f_save = self.make_section(body)
         sv_row = tk.Frame(self.f_save, bg="#1b2029")
         sv_row.pack(fill="x")
-        self.btn_sm = self.make_btn(sv_row, "#2b3240", lambda: self.run_cmd_file("Manage-Saves.cmd", allow_while_compile=True))
+        self.btn_sm = self.make_btn(sv_row, "#2b3240", self.open_save_manager)
         self.btn_sm.pack(side="left", padx=(0, 8))
         self.btn_bak = self.make_btn(sv_row, "#2b3240", lambda: self.run_save_async("backup", "footer_saving", label="launcher"))
         self.btn_bak.pack(side="left", padx=(0, 8))
@@ -1701,6 +1701,17 @@ class LauncherApp:
             p = ROOT / ("series-s.cmd" if series_s else "series-x.cmd")
             if p.is_file():
                 subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=ROOT)
+
+    def open_save_manager(self) -> None:
+        gui = self.find_file(("tools", "save-manager", "manage_saves_gui.py"), ("manage_saves_gui.py",))
+        if gui:
+            py = Path(sys.executable)
+            pyw = py.with_name("pythonw.exe")
+            exe = str(pyw if pyw.is_file() else py)
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and exe.lower().endswith("python.exe") else 0
+            subprocess.Popen([exe, str(gui), str(ROOT)], cwd=ROOT, creationflags=flags)
+            return
+        self.run_cmd_file("Manage-Saves.cmd", allow_while_compile=True)
 
     def run_save_async(self, action: str, footer_key: str, label: str = "", extra_args: list[str] | None = None, sync_ini: bool = False) -> None:
         ps1 = self._find_save_ps1()
