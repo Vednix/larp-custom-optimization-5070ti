@@ -1,4 +1,4 @@
-# LARP — Edição Pessoal Otimizada (`v1.2.4.1`) + Pré-Compilador Offline (10 Fases) + Launcher & Gerenciador de Saves
+# LARP — Edição Pessoal Otimizada (`v1.2.4.2`) + Pré-Compilador Offline (10 Fases) + Launcher & Gerenciador de Saves
 
 **[English](README.md)** · **Português (BR)** · **[README Original do LARP v1.2.4 (Inalterado)](readme.larp.md)**
 
@@ -15,7 +15,7 @@
 
 1. [Guia de Instalação & Início Rápido (`Larp-Launcher.cmd`)](#1-guia-de-instalação--início-rápido-larp-launchercmd)
 2. [Por que este fork existe (Descobertas Técnicas)](#2-por-que-este-fork-existe-descobertas-técnicas)
-3. [Novidades da `v1.2.4` + Otimizações de CPU, Memória e GPU na `v1.2.4.1`](#3-novidades-da-v124--otimizações-de-cpu-memória-e-gpu-na-v1241)
+3. [Novidades da `v1.2.4` + Otimizações de CPU, Memória e GPU na `v1.2.4.2`](#3-novidades-da-v124--otimizações-de-cpu-memória-e-gpu-na-v1242)
 4. [Guia Avançado (CLI) — Pré-Compilador Offline (10 Fases)](#4-guia-avançado-cli--pré-compilador-offline-10-fases)
 5. [Corrigindo o Limite de 4 GB do Driver NVIDIA](#5-corrigindo-o-limite-de-4-gb-do-driver-nvidia)
 6. [Gerenciador de Saves e Configurações (`Manage-Saves.cmd`)](#6-gerenciador-de-saves-e-configurações-manage-savescmd)
@@ -32,7 +32,7 @@
 - Sua pasta do jogo (dump Xbox) contendo **`game_scarlett_master.exe`** e **`shaders.rpf`**.
 
 ### Passo a Passo de Instalação
-1. **Baixe e extraia:** Baixe o arquivo `.zip` na aba *Releases* e extraia em uma pasta própria (ex.: `D:\Games\Grand Theft Auto VI\larp-enhanced\1.2.4.1\`). Mantenha cada versão separada — esta edição mantém `cache\` e `data\` **100% isolados** na própria pasta.
+1. **Baixe e extraia:** Baixe o arquivo `.zip` na aba *Releases* e extraia em uma pasta própria (ex.: `D:\Games\Grand Theft Auto VI\larp-enhanced\1.2.4.2\`). Mantenha cada versão separada — esta edição mantém `cache\` e `data\` **100% isolados** na própria pasta.
 2. **Abra o Launcher gráfico:** Dê dois cliques em **`Larp-Launcher.cmd`** na pasta raiz.
    - Ele **detecta automaticamente o idioma do Windows** (`Português (BR)`, `English`, `Español`, expansível via `locales\*.json` com fallback em inglês) e traz tamanho de lote recomendado pela RAM, tooltips e botão **`? Ajuda / FAQ`**.
    - *(Alternativa via terminal/atalho:* execute `configure.cmd` uma vez e depois abra o jogo por `series-x.cmd` ou `series-s.cmd`.)
@@ -71,11 +71,11 @@ Analisando os arquivos nativos em `shaders.rpf` (`inspect_rpf9_pso.py`), descobr
 
 ### O gargalo do cache global de 4 GB da NVIDIA ([Issue #2512](https://github.com/larpcity/larp/issues/2512)) e `D3DSCache` por `.exe`
 1. **Limite padrão de 4 GiB (`0x00AC8497`):** no Windows, cada executável cria seu próprio `.dxcache` em `%LOCALAPPDATA%\D3DSCache\`. Por padrão, o driver NVIDIA limita o cache em disco a **4096 MB (4 GiB)**. Como os 85k–228k PSOs do LARP passam de 4 GB, entradas antigas são expulsas e o driver recompila pipelines de forma síncrona em jogo (`250 ms – 2.297 ms` mesmo carregando `.blob` do disco!).
-2. **Solução dupla na `v1.2.4.1`:** compilação direta com `1.2.4.1\bin\larp.exe` + destravamento em 1 clique via `Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd` (`larp.exe nv-profile --mb 2048 --cache-unlimited`).
+2. **Solução dupla na `v1.2.4.2`:** compilação direta com o seu `bin\larp.exe` + destravamento em 1 clique via `Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd` (`larp.exe nv-profile --mb 2048 --cache-unlimited`).
 
 ---
 
-## 3. Novidades da `v1.2.4` + Otimizações de CPU, Memória e GPU na `v1.2.4.1`
+## 3. Novidades da `v1.2.4` + Otimizações de CPU, Memória e GPU na `v1.2.4.2`
 
 ### Base `v1.2.4` (`00af3db5`) e `upstream/main` (`7c24b49b`)
 - **`larp-shader` ([PR #2233](https://github.com/larpcity/larp/pull/2233))**: tradução **27% mais rápida** em wave32 (exige retradução única de shaders da `1.2.3` → `1.2.4`).
@@ -83,7 +83,7 @@ Analisando os arquivos nativos em `shaders.rpf` (`inspect_rpf9_pso.py`), descobr
 - **CPU hot-paths ([PR #1448](https://github.com/larpcity/larp/pull/1448), [PR #1557](https://github.com/larpcity/larp/pull/1557), [PR #1230](https://github.com/larpcity/larp/pull/1230))**: `execute_own` sem alocações no `present`, elisão de barreira redundante de backbuffer, deduplicação de estados fixos de D3D12 e descarte de command lists vazias.
 - **Memória / VRAM / Detile / XGameSave ([PR #2014](https://github.com/larpcity/larp/pull/2014), [PR #1716](https://github.com/larpcity/larp/pull/1716), [PR #1717](https://github.com/larpcity/larp/pull/1717), [PR #1760](https://github.com/larpcity/larp/pull/1760), [PR #2537](https://github.com/larpcity/larp/pull/2537))**: heaps compartilhados para cópias GPU pequenas, detile/tile alinhado à linha de cache, estabilidade VRAM, segurança de realocação de blocos grandes e recuperação de saves.
 
-### O que foi otimizado em CPU, Memória e GPU na `v1.2.4.1`?
+### O que foi otimizado em CPU, Memória e GPU na `v1.2.4.2`?
 - **Otimizações de CPU sempre ativas (sem risco de regressão):**
   - Caches thread-local sem lock em `subrender.rs` (`TRACK_TLS` 512 slots / `SHADOW_TLS` 64 slots).
   - Registro de barriers em lote (`HostList::stated_many`), retenção combinada de PSO+root (`HostList::keep_pair`) e leitura TTAS antes de `swap` em `pipeline::bound()`.
@@ -96,7 +96,7 @@ Analisando os arquivos nativos em `shaders.rpf` (`inspect_rpf9_pso.py`), descobr
   - `LARP_FRAME_STATS=1` (apenas profiling — ativa mutexes de `FENCES`/`SLEEPS`), `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` ([PR #2813](https://github.com/larpcity/larp/pull/2813)), `LARP_OPT_SHADOW_CACHE=1`, `LARP_COPY_MEMO=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_DESCRIPTOR_STRIPES=1`, `LARP_ASYNC_PIPELINES=1` ([PR #2673](https://github.com/larpcity/larp/pull/2673)).
   - **Por que foram desligadas por padrão:** Testes reais no Ryzen 7 5700X (8C/16T) provaram que ligar as 10 flags juntas saturou os 8 núcleos físicos com contenção SMT (`70–79,7%` de CPU / `11–12,8` threads ativas) e estourava a cache L2 de 512 KB/núcleo em cenas de `8k–13k` draws, dobrando o tempo de `preparing` (`7,5–8,1 ms → 11,5–19,1 ms`) e derrubando cenas densas para `< 20 FPS`. Voltando o `bin\launch.ps1` para a base limpa da `v1.2.3.1`, mantemos todos os ganhos sem regressão e deixamos cada flag comentada para testes A/B isolados.
 
-### Patches e PRs integrados na `v1.2.4.1`
+### Patches e PRs integrados na `v1.2.4.2`
 | Área | Origem | O que faz |
 |---|---|---|
 | **Shaders NVIDIA ([Issue #433](https://github.com/larpcity/larp/issues/433))** | [PR #2811](https://github.com/larpcity/larp/pull/2811) | Evita objetos pretos/piscando em pipelines de mesh shader lendo user-data com índice dinâmico (`USER_ZERO`). |
@@ -140,7 +140,7 @@ Os scripts estão em [`tools/pso-precompiler/`](tools/pso-precompiler/).
 ### Posso usar este pré-compilador e launcher com o LARP original (stock `v1.2.4`)?
 **Sim** — inclusive o fatiamento em lotes (`pattern-batch`), pois `LARP_PRELOAD=1` e `LARP_PIPELINE_CACHE_DIR` já existem no LARP oficial:
 
-| Recurso / Ferramenta | LARP Original (Stock `v1.2.4`) | Edição Modificada `v1.2.4.1` | Observação |
+| Recurso / Ferramenta | LARP Original (Stock `v1.2.4`) | Edição Modificada `v1.2.4.2` | Observação |
 |---|---|---|---|
 | **Pré-Compilador 10 Fases (`run_v123_compiler.py`) + Lotes** | **Funciona 100%** | **Funciona 100%** | Usa `LARP_PRELOAD=1` + `LARP_PIPELINE_CACHE_DIR` oficiais e lê `bin\launch.ps1` para selar `warm-manifest-v1.bin` igual ao gameplay. |
 | **Launcher Gráfico (`Larp-Launcher.cmd`)** | **Funciona 100%** | **Funciona 100%** | Idiomas (`PT-BR`/`EN`/`ES` + `locales\*.json`), lotes por RAM, Verificar/Reparar, Resolução, RT (`SX` & `SS`), Upscaler, FG, FPS e Console. |
@@ -168,7 +168,7 @@ Referência: [Issue #2512](https://github.com/larpcity/larp/issues/2512).
 
 ## 6. Gerenciador de Saves e Configurações (`Manage-Saves.cmd`)
 
-Cada instalação (`1.2.4.1\`) salva **exclusivamente dentro da própria pasta `data\` e `cache\`**.
+Cada instalação (`1.2.4.2\`) salva **exclusivamente dentro da própria pasta `data\` e `cache\`**.
 
 Use **`Manage-Saves.cmd`** (menu interativo), a Seção 4 do **`Larp-Launcher.cmd`**, ou [`tools/save-manager/manage_saves.ps1`](tools/save-manager/manage_saves.ps1) via CLI *(qualquer restauração, troca de slot ou reset cria um backup automático `auto-safety-*.zip` antes)*:
 
@@ -194,7 +194,7 @@ Use **`Manage-Saves.cmd`** (menu interativo), a Seção 4 do **`Larp-Launcher.cm
 | **`v1.2.3`** *(offline)* | Pré-compilação 7 fases | — | Execução limpa sem VM | — | `199.725` itens em `3.570 s` (`59m 30s`) → `160.496` `.blob`s (`11,20 GiB`) + `29.983` DXILs (`1,25 GiB`). |
 | **`v1.2.3.1`** *(base limpa)* | `15` sessões (`4,0+ h`, SX & SS) | SX `22,9–35,0` *(conforme draws)*<br>SS `28,1–29,0` *(cap 30)* | **`0` crashes / `0` travamentos** *(stalls 4 GB NV `1,6–2,3 s`)* | `10,15 GiB` RAM<br>`11,02 GiB` SX / `9,06 GiB` SS | **`564/564` (`100%`) acerto `.blob`**; com `~9k` draws: `7,5–8,1 ms` prep, **`27,6–28,0 FPS`**, GPU `80–88%`. |
 | **`v1.2.4.1` (`launch.ps1` inicial c/ 10 flags)** | `7` sessões (5 SS, 2 SX) | SX `26,2` (`33,2` em 2–4k draws, **`17,3–19,6` em 9–11k draws**)<br>SS **`13,8–18,7`** (`7,5–9k` draws) | **`0` crashes**, **`0` PSOs descartados** (`warm-manifest` `94.492`) | `9,75 GiB` RAM<br>`8,97 GiB` VRAM | Superou `1.2.3.1` em **`+3,4 a +5,0 FPS`** entre `2k–8k` draws, mas as 10 flags empilhadas causaram contenção SMT (`70–79,7%` CPU) + L2 em `8k–13k` draws (`prep` dobrou para `11,5–19,1 ms`). |
-| **`v1.2.4.1` (`launch.ps1` limpo corrigido)** | Configuração atual | Mantém os ganhos sempre-ativos da `v1.2.4` + `v1.2.4.1` sem a regressão das 10 flags | **`0` crashes**, `166.557` `.blob`s (`0` corrompidos) | — | `bin\launch.ps1` alinhado às flags enxutas da `v1.2.3.1` + `options.ini` de referência (`frame_rate = 60`, `stream_budget = default`); flags experimentais mantidas comentadas para testes A/B isolados. |
+| **`v1.2.4.2` (release atual — `launch.ps1` limpo + fix FG)** | Validada ao vivo (`0` warns / `0` erros) | SX `prep` **`7,50 ms`** em 6–8k draws (`-17%` vs `1.2.3.1`), **`9,15 ms`** em 8–10k (`-10%`) | **`0` crashes**, `231.500` `.blob`s (`0` corrompidos) | — | Revertido [PR #2650](https://github.com/larpcity/larp/pull/2650) (fim da distorção nas bordas do Frame Gen), `launch.ps1` limpo na base `v1.2.3.1` + `options.ini`, fix definitivo do `blake3` (Python 3.12+) e auto-remap portátil (Windows To Go). |
 
 ### Prova por Faixa de Draw Calls: `v1.2.3.1` vs `v1.2.4.1` (Antes de Limpar o `launch.ps1`)
 | Faixa de Draws / Frame | `v1.2.3.1` Series X (`launch.ps1` limpo) | `v1.2.4.1` Series X (10 Flags Extras Ligadas) | O que aconteceu |
