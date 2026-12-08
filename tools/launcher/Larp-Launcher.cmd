@@ -13,57 +13,44 @@ cd /d "%HERE%"
 
 rem 1) Prefer 64-bit py launcher if blake3 is already importable
 where py >nul 2>&1
-if %errorlevel% equ 0 (
-    py -3-64 -c "from blake3 import blake3" >nul 2>&1
-    if %errorlevel% equ 0 (
-        where pyw >nul 2>&1
-        if %errorlevel% equ 0 (
-            start "" pyw -3-64 "%SCRIPT%" "%ROOT%"
-            exit /b 0
-        )
-        py -3-64 "%SCRIPT%" "%ROOT%"
-        exit /b %ERRORLEVEL%
-    )
-)
+if errorlevel 1 goto try_path_b3
+py -3-64 -c "from blake3 import blake3" >nul 2>&1
+if errorlevel 1 goto try_path_b3
+goto run_py64
 
-rem 2) Otherwise prefer 64-bit python on PATH if blake3 is importable (handles multi-Python installs)
+:try_path_b3
+rem 2) Otherwise prefer 64-bit python on PATH if blake3 is importable
 where python >nul 2>&1
-if %errorlevel% equ 0 (
-    python -c "import struct; from blake3 import blake3; raise SystemExit(0 if struct.calcsize('P')==8 else 1)" >nul 2>&1
-    if %errorlevel% equ 0 (
-        where pythonw >nul 2>&1
-        if %errorlevel% equ 0 (
-            start "" pythonw "%SCRIPT%" "%ROOT%"
-            exit /b 0
-        )
-        python "%SCRIPT%" "%ROOT%"
-        exit /b %ERRORLEVEL%
-    )
-)
+if errorlevel 1 goto try_py64
+python -c "import struct; from blake3 import blake3; raise SystemExit(0 if struct.calcsize('P')==8 else 1)" >nul 2>&1
+if errorlevel 1 goto try_py64
+goto run_path
 
+:try_py64
 rem 3) Otherwise prefer any 64-bit Python via py -3-64 (avoids 32-bit MemoryError)
 where py >nul 2>&1
-if %errorlevel% equ 0 (
-    py -3-64 -c "import sys" >nul 2>&1
-    if %errorlevel% equ 0 (
-        where pyw >nul 2>&1
-        if %errorlevel% equ 0 (
-            start "" pyw -3-64 "%SCRIPT%" "%ROOT%"
-            exit /b 0
-        )
-        py -3-64 "%SCRIPT%" "%ROOT%"
-        exit /b %ERRORLEVEL%
-    )
-)
+if errorlevel 1 goto run_path
+py -3-64 -c "import sys" >nul 2>&1
+if errorlevel 1 goto run_path
+goto run_py64
 
-rem 4) Fallback to pythonw / python on PATH
+:run_py64
+where pyw >nul 2>&1
+if not errorlevel 1 (
+    start "" pyw -3-64 "%SCRIPT%" "%ROOT%"
+    exit /b 0
+)
+py -3-64 "%SCRIPT%" "%ROOT%"
+exit /b %ERRORLEVEL%
+
+:run_path
 where pythonw >nul 2>&1
-if %errorlevel% equ 0 (
+if not errorlevel 1 (
     start "" pythonw "%SCRIPT%" "%ROOT%"
     exit /b 0
 )
 where python >nul 2>&1
-if %errorlevel% equ 0 (
+if not errorlevel 1 (
     python "%SCRIPT%" "%ROOT%"
     exit /b %ERRORLEVEL%
 )
