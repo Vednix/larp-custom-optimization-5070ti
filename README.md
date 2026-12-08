@@ -13,26 +13,49 @@
 
 ## Table of Contents
 
-1. [Quickstart for New Users (`Larp-Launcher.cmd`)](#1-quickstart-for-new-users-larp-launchercmd)
+1. [Installation Guide & Quickstart (`Larp-Launcher.cmd`)](#1-installation-guide--quickstart-larp-launchercmd)
 2. [Technical Discoveries (Why ~89k Real PSOs Were Incomplete)](#2-technical-discoveries-why-89k-real-psos-were-incomplete)
-3. [What's New in `v1.2.4` + `v1.2.4.1` Custom Optimizations](#3-whats-new-in-v124--v1241-custom-optimizations)
+3. [What's New in `v1.2.4` + `v1.2.4.1` CPU, Memory & GPU Optimizations](#3-whats-new-in-v124--v1241-cpu-memory--gpu-optimizations)
 4. [Advanced CLI Guide — 10-Phase Offline Precompiler](#4-advanced-cli-guide--10-phase-offline-precompiler)
-5. [Fixing NVIDIA's 4 GB Shader Cache Cap (`#2512`)](#5-fixing-nvidias-4-gb-shader-cache-cap-2512)
+5. [Fixing NVIDIA's 4 GB Shader Cache Cap](#5-fixing-nvidias-4-gb-shader-cache-cap)
 6. [Save & Config Manager (`Manage-Saves.cmd`) & Portable PC Transfers](#6-save--config-manager-manage-savescmd--portable-pc-transfers)
-7. [Benchmarks & Empirical Validation](#7-benchmarks--empirical-validation)
+7. [Benchmarks, Per-Version FPS/Stability & "Is It CPU-Bound?"](#7-benchmarks-per-version-fpsstability--is-it-cpu-bound)
+8. [Credits, Indirect Contributors & Referenced Upstream PRs / Issues](#8-credits-indirect-contributors--referenced-upstream-prs--issues)
 
 ---
 
-## 1. Quickstart for New Users (`Larp-Launcher.cmd`)
+## 1. Installation Guide & Quickstart (`Larp-Launcher.cmd`)
 
-You **do not need CLI knowledge or an AI assistant** to configure, precompile, back up saves, or play:
-1. Install **Python 3.10+** on Windows (*"Add Python to PATH"* enabled).
-2. Double-click **`Larp-Launcher.cmd`** in the package root. It **auto-detects your OS language** (`English`, `Português (BR)`, `Español`, extensible via `locales\*.json` with English fallback) and shows RAM-based batch recommendations + hover tooltips + `? FAQ`.
-3. In the dark-mode GUI:
-   - **Step 1:** Click **"Browse..."** and select your game folder (`game_scarlett_master.exe` + `shaders.rpf`).
-   - **Step 2:** If NVIDIA warns about the 4 GB cap, click **"Fix 4 GB Cap + 2 GB Heap (Admin)"**. If `blake3` is missing (used to compute LARP's shader IDs & verify `.blob` integrity), click **"Install blake3 (pip)"**.
-   - **Step 3:** Choose your RAM-matched **Batch Size** (or leave `Auto` — `65,536` on `64 GB` RAM) and click **"Precompile All (10 Phases)"**. You can **Pause / Resume**, **Start Over**, **Verify Cache & Shaders**, or **Repair Missing Only** at any time, and closing the Launcher gives the option to keep precompiling cleanly in the background.
-   - **Step 4:** Configure **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next game start), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — available for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S** (runs cleanly without stray blank terminals and includes a live **Console / Log** viewer). Use Section 4 for **1-click Export / Import `.zip`** save transfers.
+### Prerequisites
+- **Windows 10 / 11 (64-bit)** with a D3D12 GPU supporting Mesh Shaders and Barycentrics.
+- **Python 3.10+** from [python.org](https://www.python.org/downloads/windows/) — check **"Add python.exe to PATH"** during installation.
+- Your extracted Xbox game folder containing **`game_scarlett_master.exe`** and **`shaders.rpf`**.
+
+### Step-by-Step Setup
+1. **Download & Extract:** Download the release `.zip` from the Releases page and extract it to a dedicated folder (e.g., `D:\Games\Grand Theft Auto VI\larp-enhanced\1.2.4.1\`). Keep each version in its own folder — this build keeps `cache\` and `data\` **100% self-contained**.
+2. **Launch the GUI:** Double-click **`Larp-Launcher.cmd`** in the extracted folder.
+   - It **auto-detects your Windows language** (`English`, `Português (BR)`, `Español`, extensible via `locales\*.json` with English fallback) and shows RAM-matched batch sizes, hover tooltips, and `? FAQ`.
+   - *(Optional CLI alternative:* run `configure.cmd` once, then launch via `series-x.cmd` or `series-s.cmd`.)
+3. **Point to Your Game Folder (Step 1 in Launcher):**
+   - Click **"Browse..."** and select the folder containing `game_scarlett_master.exe` and `shaders.rpf` (saved to `game-dir.txt`).
+   - **External SSD / Windows To Go note:** If you move the folder across PCs or boot from Windows To Go (where `G:\` or `E:\` becomes `C:\`), `bin\launch.ps1`, `run_v123_compiler.py`, and `larp_launcher.py` **automatically remap the drive letter** or check parent folders (`..\..`) and self-heal `game-dir.txt`.
+4. **Environment Checks — NVIDIA 4 GB Cap & `blake3` (Step 2 in Launcher):**
+   - **NVIDIA users:** If the Launcher warns about the 4 GB global shader cache cap ([Issue #2512](https://github.com/larpcity/larp/issues/2512)), click **"Fix 4 GB Cap + 2 GB Heap (Admin)"** (or run `Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd`).
+   - **Python `blake3`:** Required by the precompiler to compute LARP shader IDs and verify `.blob` checksums (`VICBLOB1`). Click **"Install blake3 (pip)"** if prompted.
+5. **Offline Shader & PSO Precompilation (Step 3 in Launcher):**
+   - Leave **Batch Size** on **`Auto`** (`4k` ≤ 16 GB RAM, `16k` ≤ 32 GB, `32k` ≤ 48 GB, `64k` ≥ 64 GB) and click **"Precompile All (10 Phases)"**.
+   - You can **Pause / Resume**, **Start Over**, **Verify Cache & Shaders**, or **Repair Missing Only** at any time; closing the Launcher lets you keep precompiling in the background.
+6. **Play (Step 4 in Launcher):**
+   - Pick **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next launch), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS cap** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S**.
+
+### Troubleshooting `blake3` ("Installed with `pip install blake3`, Still Fails")
+If you previously saw `ModuleNotFoundError: No module named 'blake3.blake3'` even after running `pip install blake3`, there are two common causes — **both fixed in this release**:
+1. **Bundled `cp311` binary shadowing Python 3.12+:** Older precompiler scripts inserted `tools\blake3_deps` (containing a Python 3.11 `.pyd`) at `sys.path[0]`, overriding `site-packages` on Python 3.12/3.13/3.14. Our scripts now try your system Python's `site-packages` **first** and only fall back to `tools\blake3_deps` on `ImportError`.
+2. **Multiple Python versions installed (`python` vs `py`):** If `pip install blake3` installed into Python 3.12 while `python` on `PATH` runs Python 3.11 (or vice versa), install explicitly into the interpreter that runs the script:
+   ```bat
+   python -m pip install --upgrade blake3
+   ```
+   Verify with `python -c "import sys; from blake3 import blake3; print(sys.version, blake3(b'ok').hexdigest()[:16])"`.
 
 ---
 
@@ -45,31 +68,45 @@ By reverse-engineering `shaders.rpf` (`tools/pso-precompiler/inspect_rpf9_pso.py
 - **`PS09`**: `25,471` Rockstar precompiled Xbox graphics PSO records. The trailing 16 bytes of each binding metadata block (`meta[sz - 28 : sz - 12]`) match **`DXBC HASH[4:20]`** byte-for-byte, mapping **`25,450 / 25,471` (`99.92%`)** of console graphics PSOs back to exact `SGD5` shader pairs offline!
 - **D3D12 Padding Canonicalization**: zeroing uninitialized padding bytes in `D3D12_DEPTH_STENCIL_DESC1` and `D3D12_BLEND_DESC` raises cross-run graphics pipeline recall from **13.6% → 81.8%** on Mesh+Pixel and **100%** on Mesh-only.
 
-### NVIDIA's 4 GB Global Cache Cap (`#2512`) & Per-Executable `D3DSCache`
-1. Windows/NVIDIA stores a separate `.dxcache` per executable path under `%LOCALAPPDATA%\D3DSCache\`, capped globally at **4096 MB (4 GiB)** by default (`0x00AC8497`). Because LARP's 85k+–228k PSOs exceed 4 GiB, old entries get evicted and NVIDIA synchronously rebuilds pipelines mid-game (`250 ms – 2,297 ms` stalls even with `.blob` files present).
+### NVIDIA's 4 GB Global Cache Cap ([Issue #2512](https://github.com/larpcity/larp/issues/2512)) & Per-Executable `D3DSCache`
+1. Windows/NVIDIA stores a separate `.dxcache` per executable path under `%LOCALAPPDATA%\D3DSCache\`, capped globally at **4096 MB (4 GiB)** by default (`0x00AC8497`). Because LARP's 85k–228k PSOs exceed 4 GiB, old entries get evicted and NVIDIA synchronously rebuilds pipelines mid-game (`250 ms – 2,297 ms` stalls even with `.blob` files present).
 2. `v1.2.4.1` solves both halves: compiling fresh with `1.2.4.1\bin\larp.exe` (populating both `.blob`s and its own `D3DSCache`) + providing 1-click `nv-profile --mb 2048 --cache-unlimited`.
 
 ---
 
-## 3. What's New in `v1.2.4` + `v1.2.4.1` Custom Optimizations
+## 3. What's New in `v1.2.4` + `v1.2.4.1` CPU, Memory & GPU Optimizations
 
 ### Upstream `v1.2.4` (`00af3db5`) + `upstream/main` (`7c24b49b`)
-- **`larp-shader` (`#2233`)**: **27% faster** wave32 shader translation.
-- **Warm Manifest (`#2007`)**: `warm-manifest-v1.bin` skips on-disk `.blob` pipelines in ~60 ms on startup.
-- **CPU hot-paths (`#1448`, `#1557`, `#1230`)**: zero-alloc `execute_own` fast path, redundant backbuffer barrier elision, fixed-function D3D12 state deduplication, and untouched empty command list skipping.
-- **Streamline / Detile / XGameSave (`#2014`, `#1716`, `#1717`, `#1760`)**: VRAM stability and save crash-recovery.
+- **`larp-shader` ([PR #2233](https://github.com/larpcity/larp/pull/2233))**: **27% faster** wave32 shader translation.
+- **Warm Manifest ([PR #2007](https://github.com/larpcity/larp/pull/2007))**: `warm-manifest-v1.bin` skips on-disk `.blob` pipelines in ~60 ms on startup.
+- **CPU hot-paths ([PR #1448](https://github.com/larpcity/larp/pull/1448), [PR #1557](https://github.com/larpcity/larp/pull/1557), [PR #1230](https://github.com/larpcity/larp/pull/1230))**: zero-alloc `execute_own` fast path, redundant backbuffer barrier elision, fixed-function D3D12 state deduplication, and untouched empty command list skipping.
+- **Memory / VRAM / Detile / XGameSave ([PR #2014](https://github.com/larpcity/larp/pull/2014), [PR #1716](https://github.com/larpcity/larp/pull/1716), [PR #1717](https://github.com/larpcity/larp/pull/1717), [PR #1760](https://github.com/larpcity/larp/pull/1760), [PR #2537](https://github.com/larpcity/larp/pull/2537))**: shared heaps for small GPU-owned host copies, cache-line coalesced texture detile/tile, VRAM stability, big-block realloc safety, and save crash-recovery.
+
+### CPU, Memory & GPU Optimization Breakdown in `v1.2.4.1`
+- **Always-on CPU improvements (zero regression risk):**
+  - Lock-free thread-local subrender caches (`TRACK_TLS` 512 slots / `SHADOW_TLS` 64 slots in `subrender.rs`).
+  - Batched barrier recording (`HostList::stated_many`), batched PSO/root retention (`HostList::keep_pair`), and read-first TTAS in `pipeline::bound()`.
+  - Upstream [PR #1230](https://github.com/larpcity/larp/pull/1230), [PR #1448](https://github.com/larpcity/larp/pull/1448), [PR #1557](https://github.com/larpcity/larp/pull/1557), and [PR #2233](https://github.com/larpcity/larp/pull/2233).
+- **Always-on Memory & GPU stability improvements:**
+  - GPU settle before rebuild allocations on mid-game upscaler/resolution reset ([PR #2785](https://github.com/larpcity/larp/pull/2785)), preventing VRAM spikes.
+  - NVIDIA stale user-data fix ([Issue #433](https://github.com/larpcity/larp/issues/433) / [PR #2811](https://github.com/larpcity/larp/pull/2811)), wave32 tiled shadow fixes ([PR #2549](https://github.com/larpcity/larp/pull/2549) + [PR #2586](https://github.com/larpcity/larp/pull/2586)), DLSS/NIS/FG motion-vector & HDR sanitization ([PR #2650](https://github.com/larpcity/larp/pull/2650), [PR #2111](https://github.com/larpcity/larp/pull/2111), [PR #1416](https://github.com/larpcity/larp/pull/1416)), and `LARP_DLSS_CROP_PADDING=1`.
+  - Automatic NvAPI 4 GB disk-cache detection & `--cache-unlimited` fix ([Issue #2512](https://github.com/larpcity/larp/issues/2512)), plus guaranteed pipeline cache saving on F10 Restart/exit ([PR #2514](https://github.com/larpcity/larp/pull/2514)).
+- **Opt-in A/B switches (kept OFF by default in `bin\launch.ps1` after real-world testing):**
+  - `LARP_FRAME_STATS=1` (profiling only — activates `FENCES`/`SLEEPS` mutex instrumentation), `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` ([PR #2813](https://github.com/larpcity/larp/pull/2813)), `LARP_OPT_SHADOW_CACHE=1`, `LARP_COPY_MEMO=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_DESCRIPTOR_STRIPES=1`, `LARP_ASYNC_PIPELINES=1` ([PR #2673](https://github.com/larpcity/larp/pull/2673)).
+  - **Why these are OFF by default:** Live telemetry on an 8C/16T Ryzen 7 5700X showed that enabling all 10 toggles simultaneously saturated all 8 physical cores with SMT contention (`70–79.7%` CPU / `11–12.8` active threads) and thrashed per-core 512 KB L2 caches in `8k–13k` draw scenes, doubling `preparing` time (`7.5–8.1 ms → 11.5–19.1 ms`) and dropping heavy-scene FPS below `20 FPS`. Keeping `bin\launch.ps1` on the clean `v1.2.3.1` runtime switches restores full speed while leaving every toggle available for isolated A/B tests.
 
 ### Custom & Audited PRs Integrated in `v1.2.4.1`
 | Area | Source | Effect |
 |---|---|---|
-| **NVIDIA Stale User-Data (`#433`)** | PR `#2811` | Eliminates black/flickering objects on NVIDIA mesh-shader pipelines via dynamic `USER_ZERO` row indexing. |
-| **Wave32 Tiled Shadows** | PR `#2549` + PR `#2586` | Places all **13** unreplaced `CS_ShadowRenderTiled*` shaders in `Rule::LanePairs`. |
-| **Async Post-Load PSOs** | PR `#2673` | `LARP_ASYNC_PIPELINES=1` compiles non-lasting graphics PSOs asynchronously after world load. |
-| **Guaranteed Cache Persistence** | PR `#2514` | Saves `created-pipelines.bin` & `warm-manifest-v1.bin` on F10 Restart, title exit, and console close. |
-| **0.5 ms Timer & Short Sleep** | PR `#2813` | `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` prevents `~1.56 ms` `Sleep(1)` oversleeps in non-audio polling loops. |
-| **Multi-Core Recording & TLS Locks** | Based on `5c43fe6` | Lock-free `TRACK_TLS` (512) / `SHADOW_TLS` (64) in `subrender.rs`, `HostList::stated_many`, `HostList::keep_pair`, `LARP_OPT_SHADOW_CACHE=1` (16-slot `KEPT_ANSWERS`), and `pipeline::bound()` TTAS. |
-| **DLSS / NIS / Frame Gen** | PR `#2785`, `#2650`, `#2111`, `#1416`, `#1558`, `#1811` | GPU settle across reset before rebuild allocations, native FG MV scale normalization, `LARP_DLSS_CROP_PADDING=1`, NaN/Inf/HDR sanitization, optional `0xD8` bias mask, `scale > 2/3` warning. |
-| **NVIDIA 4 GB Cap & Telemetry** | Custom `v1.2.4.1` | NvAPI `GetBaseProfile` (`0x00AC8497`) detection + `--cache-unlimited` in `nv-profile` + advisor warning; `LARP_FRAME_STATS=1` logs `GetProcessTimes` % CPU & waits without GPU timestamp overhead. |
+| **NVIDIA Stale User-Data ([Issue #433](https://github.com/larpcity/larp/issues/433))** | [PR #2811](https://github.com/larpcity/larp/pull/2811) | Eliminates black/flickering objects on NVIDIA mesh-shader pipelines via dynamic `USER_ZERO` row indexing. |
+| **Wave32 Tiled Shadows** | [PR #2549](https://github.com/larpcity/larp/pull/2549) + [PR #2586](https://github.com/larpcity/larp/pull/2586) | Places all **13** unreplaced `CS_ShadowRenderTiled*` shaders in `Rule::LanePairs`. |
+| **Async Post-Load PSOs** | [PR #2673](https://github.com/larpcity/larp/pull/2673) | Opt-in `LARP_ASYNC_PIPELINES=1` compiles non-lasting graphics PSOs asynchronously after world load. |
+| **Guaranteed Cache Persistence** | [PR #2514](https://github.com/larpcity/larp/pull/2514) | Saves `created-pipelines.bin` & `warm-manifest-v1.bin` on F10 Restart, title exit, and console close. |
+| **0.5 ms Timer & Short Sleep** | [PR #2813](https://github.com/larpcity/larp/pull/2813) | Opt-in `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` for non-audio `Sleep(1)` polling loops (off by default to avoid 8-core SMT saturation). |
+| **Multi-Core Recording & Locks** | Custom `v1.2.4.1` | Lock-free `TRACK_TLS` (512) / `SHADOW_TLS` (64) in `subrender.rs`, `HostList::stated_many`, `HostList::keep_pair`, `pipeline::bound()` TTAS, plus opt-in `LARP_OPT_SHADOW_CACHE=1`. |
+| **DLSS / NIS / Frame Gen** | [PR #2785](https://github.com/larpcity/larp/pull/2785), [PR #2650](https://github.com/larpcity/larp/pull/2650), [PR #2111](https://github.com/larpcity/larp/pull/2111), [PR #1416](https://github.com/larpcity/larp/pull/1416), [PR #1558](https://github.com/larpcity/larp/pull/1558), [Issue #1811](https://github.com/larpcity/larp/issues/1811) | GPU settle across reset before rebuild allocations, native FG MV scale normalization, `LARP_DLSS_CROP_PADDING=1`, NaN/Inf/HDR sanitization, optional `0xD8` bias mask, `scale > 2/3` warning. |
+| **Stability & Crash Fixes** | [PR #709](https://github.com/larpcity/larp/pull/709), [PR #2288](https://github.com/larpcity/larp/pull/2288), [PR #2537](https://github.com/larpcity/larp/pull/2537) | Range allocator lock isolation, `wrapping_mul` in `clwb_loop`, safe big-block reallocation ordering. |
+| **NVIDIA 4 GB Cap & Telemetry** | [Issue #2512](https://github.com/larpcity/larp/issues/2512) + Custom | NvAPI `GetBaseProfile` (`0x00AC8497`) detection + `--cache-unlimited` in `nv-profile` + advisor warning; opt-in `LARP_FRAME_STATS=1` logs `GetProcessTimes` % CPU & waits. |
 | **Offline GNU Build** | Custom `v1.2.4.1` | Agility SDK `.def` exports on MinGW (`apps/larp/build.rs`), `-luuid` link (`crates/larp-gpu/build.rs`), offline build without external `mimalloc`. |
 
 ---
@@ -105,18 +142,20 @@ Can a user run these tools with **official unmodified LARP (`v1.2.4` / `v1.2.3`)
 | Feature / Tool | Stock Official LARP (`v1.2.4`) | Modified `v1.2.4.1` (This Fork) | Notes |
 |---|---|---|---|
 | **10-Phase Precompiler (`run_v123_compiler.py`) + Batching** | **Works 100%** | **Works 100%** | Uses upstream `LARP_PRELOAD=1` + `LARP_PIPELINE_CACHE_DIR` and auto-reads `bin\launch.ps1` to match your exact `larp.exe` and `warm-manifest-v1.bin`. |
-| **GUI Launcher (`Larp-Launcher.cmd`)** | **Works 100%** | **Works 100%** | Multilingual (`EN`/`PT-BR`/`ES` + `locales/*.json`), RAM batch size, Verify/Repair, Resolution, RT presets (`SX` & `S`), Upscaler, FG, FPS & Console. |
+| **GUI Launcher (`Larp-Launcher.cmd`)** | **Works 100%** | **Works 100%** | Multilingual (`EN`/`PT-BR`/`ES` + `locales/*.json`), RAM batch size, Verify/Repair, Resolution, RT presets (`SX` & `SS`), Upscaler, FG, FPS & Console. |
 | **Save & Config Manager (`Manage-Saves.cmd`)** | **Works 100%** | **Works 100%** | Local backups, slots, and cross-PC `.zip` transfers use standard `data\7952987A\`, `options.ini`, `controls.ini`. |
 | **NVIDIA 2 GB Shader Heap (`nv-profile --mb 2048`)** | **Works 100%** | **Works 100%** | Built into upstream LARP. |
 | **NVIDIA Unlimited Cache (`--cache-unlimited`)** | Manual in NVIDIA Control Panel / App | **1-Click Admin CLI** | Stock `larp.exe` lacks `0x00AC8497` NvAPI support; Launcher detects stock builds and reminds you to set *Shader Cache Size = Unlimited* manually. |
-| **Stability/CPU Patches (`#2811`, `#2549`+`#2586`, `#2673`, `#2514`, `#2813`, TLS hotpaths, `LARP_FRAME_STATS`)** | Not included | **Included** | Eliminates NVIDIA `#433` black meshes, adds wave32 tiled shadow replacements, async PSOs, 0.5 ms timer, and TLS locks. |
+| **Stability/CPU Patches ([PR #2811](https://github.com/larpcity/larp/pull/2811), [PR #2549](https://github.com/larpcity/larp/pull/2549)+[PR #2586](https://github.com/larpcity/larp/pull/2586), [PR #2673](https://github.com/larpcity/larp/pull/2673), [PR #2514](https://github.com/larpcity/larp/pull/2514), [PR #2813](https://github.com/larpcity/larp/pull/2813), TLS hotpaths, `LARP_FRAME_STATS`)** | Not included | **Included** | Eliminates NVIDIA [Issue #433](https://github.com/larpcity/larp/issues/433) black meshes, adds wave32 tiled shadow replacements, async PSOs, 0.5 ms timer, and lock-free TLS hotpaths. |
 
 > [!WARNING]
-> **Always precompile using the exact same `bin\larp.exe` you play with.** Windows stores `%LOCALAPPDATA%\D3DSCache\` per executable path, `warm-manifest-v1.bin` hashes the `larp.exe` build, and `v1.2.4.1` includes shader translation fixes (`#2811` / `#2549` / `#2586`) that produce different `.dxil`/`.blob` hashes from stock `v1.2.4`. Never copy a `.blob` cache compiled by stock `v1.2.4` into `v1.2.4.1` (or vice versa).
+> **Always precompile using the exact same `bin\larp.exe` you play with.** Windows stores `%LOCALAPPDATA%\D3DSCache\` per executable path, `warm-manifest-v1.bin` hashes the `larp.exe` build, and `v1.2.4.1` includes shader translation fixes ([PR #2811](https://github.com/larpcity/larp/pull/2811) / [PR #2549](https://github.com/larpcity/larp/pull/2549) / [PR #2586](https://github.com/larpcity/larp/pull/2586)) that produce different `.dxil`/`.blob` hashes from stock `v1.2.4`. Never copy a `.blob` cache compiled by stock `v1.2.4` into `v1.2.4.1` (or vice versa).
 
 ---
 
-## 5. Fixing NVIDIA's 4 GB Shader Cache Cap (`#2512`)
+## 5. Fixing NVIDIA's 4 GB Shader Cache Cap
+
+See [Issue #2512](https://github.com/larpcity/larp/issues/2512).
 
 - **Check status:** `bin\larp.exe nv-profile`
 - **1-Click Admin Fix:** run **`Set-NVIDIA-Unlimited-Cache-RunAsAdmin.cmd`** (or click Fix in `Larp-Launcher.cmd`), which runs:
@@ -143,32 +182,80 @@ Run **`Manage-Saves.cmd`** (interactive menu) or [`tools/save-manager/manage_sav
 
 ---
 
-## 7. Benchmarks, Version Evolution & Gameplay Coverage (`12.37 h` Logged)
+## 7. Benchmarks, Per-Version FPS/Stability & "Is It CPU-Bound?"
 
-### Version Comparison vs Original (Stock) LARP (`17` Deduplicated Sessions, `12.37 h` Play)
-| Version / Setup | Logged Playtime | Known Shaders (`created-shaders.bin`) | Known / Precompiled PSOs | Key Empirical Results & Newly Detected Shaders |
-|---|---:|---:|---:|---|
-| **Stock LARP (without offline precompiler)** | `0 → 12.37 h` | Organic only: plateaus at `~19,064 / 25,893` (`73.6%`) | Organic only: `60,620` (`7 h`) → `~88,805` (`12.4 h`) | Leaves **`6,829` (`26.4%`) `SGD5` shaders** & **`~139,662` unseen/predicted PSOs** uncompiled until first camera encounter; cold menu hold `1,175.3 s` (`19m 35s` on `v1.2.0`); stock 4 GB NVIDIA cache eviction triggers `1,632 – 2,293 ms` stutters even from `.blob`. |
-| **`v1.1.12` (Early Catalog Discovery)** | **`2.08 h`** (`9` sessions) | `19,061 → 19,064` | `88,698 → 88,744` (`368 → 475` `quad_mask`, `3,030 → 3,486` `drawn`) | First warm startup timings **`17.4 – 27.5 s`** (`83,354` skipped with `.blob`), establishing the baseline catalog from Series X & Series S captures. |
-| **`v1.2.0` (Endurance + Co-occurrence V1)** | **`7.04 h`** (`2` sessions, incl. `6.96 h` run) | `8,576` organic + `19,064` donor | `60,620` organic + `1,801` Mesh+Pixel test (`57,367` blobs) | Measured `1,175.3 s` cold compile without warm-manifest and confirmed organic discovery plateaus far below the static `shaders.rpf` shader pool. |
-| **`v1.2.3` (7-Phase Offline Precompiler)** | Offline baseline (`0 h` extra play) | **`25,893`** (**`+6,829`** extracted from `shaders.rpf` `SGD5`) | **`199,725`** queued → **`160,496` `.blob`s** (`11.20 GiB`) + **`29,983` DXILs** (`1.25 GiB`) | Clean non-VM compile baseline: **`3,570 s` (`59m 30s`)**; reached **100%** of extractable non-geometry-shader `SGD5` DXBC containers. |
-| **`v1.2.3.1` (Custom Patches + Play Audit)** | **`3.26 h`** (`6` sessions, SX & SS) | `25,893` seeded (`0` misses) | **`88,805`** base → `89,382` live (`+564` gameplay PSOs tracked) | **`564 / 564` (`100.0%`)** `.blob` hit rate in play (`created_in_play_compiled = 0`, `shader_cache_misses = 0`); warm menu ready in **`16.4 – 18.1 s`** (`82,358 – 83,056` skipped via `warm-manifest-v1.bin`); exposed per-exe `D3DSCache` + NVIDIA 4 GB cap (`2,293.0 ms` max driver stall). |
-| **`v1.2.4.1` (This 10-Phase Edition)** | Cumulative **`12.37 h`** seed | **`25,893`** → **`30,032` DXILs** (`1.251 GiB`) | **`228,467`** items → **`166,557` `.blob`s** (`11.59 GiB`, **`+28,742`** unseen Phases 8–10) | Verified healthy (`0` corrupt); `warm-manifest-v1.bin` sealed (**`94,492` entries**, `2.88 MiB`); `D3DSCache` grew `23.217 → 25.645 GiB` (`+2.428 GiB`); `#2811`/`#2549`/`#2586`/`#2673`/`#2514`/`#2813`, `--cache-unlimited`, Launcher & Save Manager. |
+### Per-Version FPS, Stability & Cache Comparison (Ryzen 7 5700X + RTX 5070 Ti 16 GB)
+| Version | Logged Sessions / Playtime | Base FPS (Median / p10) | Stability (Crashes / Stalls) | Peak RAM / VRAM | Cache & Key Takeaway |
+|---|---:|---:|---|---:|---|
+| **`v1.1.12`** | `9` sessions (`2.08 h`) | SX `27.4–29.8` / `16.5–22.3`<br>SS `29.4–30.0` / `19.1–23.0` | `29` crash lines, `1` stall | `14.87 GiB` RAM | Early organic discovery (`19,064` shaders, `88,744` PSOs); warm startup `17.4–27.5 s`. |
+| **`v1.2.0`** | `2` sessions (`7.04 h`) | `30.0` *(menu/light scenes)* | `8` crash lines, `1` stall | `6.52 GiB` RAM | Confirmed `1,175.3 s` cold compile without warm-manifest and organic catalog ceiling. |
+| **`v1.2.3`** *(offline)* | 7-phase precompile | — | Clean non-VM run | — | `199,725` items in `3,570 s` (`59m 30s`) → `160,496` `.blob`s (`11.20 GiB`) + `29,983` DXILs (`1.25 GiB`). |
+| **`v1.2.3.1`** *(clean baseline)* | `15` sessions (`4.0+ h`, SX & SS) | SX `22.9–35.0` *(by draw load)*<br>SS `28.1–29.0` *(30 cap)* | **`0` crashes / `0` hangs** *(4 GB NV cache eviction stalls `1.6–2.3 s`)* | `10.15 GiB` RAM<br>`11.02 GiB` SX / `9.06 GiB` SS | **`564/564` (`100%`) `.blob` hit rate**; at `~9k` draws: `7.5–8.1 ms` prep, **`27.6–28.0 FPS`**, GPU `80–88%`. |
+| **`v1.2.4.1` (initial 10-flag `launch.ps1`)** | `7` sessions (5 SS, 2 SX) | SX `26.2` (`33.2` @ 2–4k draws, **`17.3–19.6` @ 9–11k draws**)<br>SS **`13.8–18.7`** (`7.5–9k` draws) | **`0` crashes**, **`0` dropped PSOs** (`warm-manifest` `94,492`) | `9.75 GiB` RAM<br>`8.97 GiB` VRAM | Beat `1.2.3.1` by **`+3.4 to +5.0 FPS`** at `2k–8k` draws, but stacking all 10 opt-in env flags caused SMT (`70–79.7%` CPU) + L2 thrashing at `8k–13k` draws (`prep` doubled to `11.5–19.1 ms`). |
+| **`v1.2.4.1` (clean `launch.ps1` fix)** | Current release config | Retains `v1.2.4` + `v1.2.4.1` always-on gains without 10-flag regression | **`0` crashes**, `166,557` `.blob`s (`0` corrupt) | — | Reverted `bin\launch.ps1` to `v1.2.3.1`'s proven low-overhead switches + `options.ini` baseline (`frame_rate = 60`, `stream_budget = default`), keeping experimental flags commented for isolated A/B tests. |
 
-### Real Gameplay Coverage Validation (`v1.2.3.1`, 3.26 hours across Series X & Series S)
-- **Runtime pipeline blob cache hit rate:** **`564 / 564` (`100.0%`)** of new PSOs encountered in play were already precompiled as `.blob`s on disk (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
-- **Series S vs Series X Bottleneck Profile (Ryzen 7 5700X + RTX 5070 Ti, 1440p DLSS Quality + FG 2x):**
-  | Console Mode | Draws / frame (median / max) | CPU `prep` (median / max) | Base FPS (median) | GPU Busy (median) | Peak VRAM |
-  |---|---:|---:|---:|---:|---:|
-  | **Xbox Series S** | `1,624` / `4,842` (peak `11,320`) | `4.0–7.0 ms` / `18.5 ms` | **`28.1 – 29.0 FPS`** *(30 cap)* | `47% – 66%` | `7.46 GB` |
-  | **Xbox Series X** | `5,676 – 6,108` / `14,624` | `7.3–8.9 ms` / `37.0 ms` | **`22.4 – 24.8 FPS`** | `63%` *(CPU-bound headroom)* | `10.84 GB` |
+### Draw-Bucketed A/B Proof: `v1.2.3.1` vs `v1.2.4.1` (Before Cleaning `launch.ps1`)
+| Draws / Frame Bucket | `v1.2.3.1` Series X (Clean `launch.ps1`) | `v1.2.4.1` Series X (10 Extra Flags ON) | What Happened |
+|---|---:|---:|---|
+| `2,000 – 4,000` | `28.2 FPS` (`5.80 ms` prep, GPU `63%`) | **`33.2 FPS`** (`5.30 ms` prep, GPU `73%`) | Always-on `v1.2.4` + `v1.2.4.1` wins (**`+5.0 FPS`**). |
+| `4,000 – 6,000` | `25.4 FPS` (`7.15 ms` prep, GPU `65%`) | **`30.4 FPS`** (`6.80 ms` prep, GPU `82%`) | Always-on `v1.2.4` + `v1.2.4.1` wins (**`+5.0 FPS`**). |
+| `6,000 – 8,000` | `22.9 FPS` (`9.00 ms` prep, GPU `64%`) | **`26.3 FPS`** (`9.20 ms` prep, GPU `75%`) | Still faster (**`+3.4 FPS`**), `prep` starts rising. |
+| `8,000 – 10,000` | `20.8 FPS` (`10.15 ms` prep, GPU `64%`) | `22.3 FPS` (`12.20 ms` prep, GPU `60%`, dips to `17.3 FPS` / `19.1 ms` prep) | 10 stacked flags saturate SMT (`70–79.7%` CPU) and thrash L2 cache, starving the GPU (`51–58%`). |
 
-### Clean 7-Phase Precompile Baseline (`v1.2.3`, no concurrent VM)
-- **Total compiled items:** `199,725` in **`3,570 s` (`59m 30s`)**
-- **Generated artifacts:** `160,496` `.blob`s (`11.20 GiB`) + `29,983` DXIL shaders (`1.25 GiB`)
+### FAQ: "Is It CPU-Bound?" (Why Are Both CPU % and GPU % Below 100%?)
+A common question when reading the bottleneck table (`GPU Busy ~63%` while Windows Task Manager shows `~25–45%` total CPU): **"Wait — is it CPU-bound?"**
 
-### Verified `v1.2.4.1` 10-Phase Results
-- **Unified plan completed:** **`228,467 / 228,467`** items (`4,404` `drawn-pipelines.txt` keys, `603` initial / `2,406` merged `quad-pipelines.txt` keys, `25,893` DXBC containers in `created-shaders.bin`, `92,095` `created-pipelines.bin` records).
+**Yes — it is *critical-path* CPU-bound (few-thread bottleneck), not all-core CPU-bound:**
+1. **Why total CPU % stays around 25–45%:** On an 8-core / 16-thread Ryzen 7 5700X, Windows reports aggregate usage across all 16 logical threads. If 2–4 critical threads (the game's main simulation/render thread + LARP's D3D12 command-list recording and `ExecuteCommandLists` submission path) are pinned at 100% while the remaining 12 threads sit idle, total CPU reads only ~25–35% even though the frame cannot finish any faster.
+2. **Why GPU % sits around 47–66%:** The RTX 5070 Ti renders each frame quickly and then waits idle for the CPU to finish recording `5,600–14,600` Xbox D3D12.X draw calls (`7.3–10.6 ms` in `preparing` + title CPU tick).
+3. **Direct proof from the logs:**
+   - Switching to **Xbox Series S** cuts draw calls roughly in half (`~2,200–4,800` draws, `4.0–7.0 ms` prep) and immediately lifts base FPS to the 30 FPS lock without changing resolution.
+   - Cranking `rt_dynamic_shadows` / `rt_directional_shadows` / `bvh_quality` to `ultra` adds thousands of extra draw calls and CPU BVH/submission work, dropping FPS to `13.8–19.6 FPS` while GPU utilization stays at `55–66%`.
+   - Turning on `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` + `LARP_FRAME_STATS=1` pushed total CPU to `70–79.7%` (11–12.8 active threads), causing SMT contention on the 8 physical cores and immediately *lowering* GPU utilization (`80–88% → 51–58%`) and FPS!
+
+### Real Gameplay Coverage & Verified 10-Phase Precompile Artifacts (`v1.2.4.1`)
+- **Runtime pipeline blob cache hit rate (`v1.2.3.1`, 3.26 h audit):** **`564 / 564` (`100.0%`)** (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
+- **Unified 10-phase plan completed (`v1.2.4.1`):** **`228,467 / 228,467`** items (`4,404` `drawn-pipelines.txt` keys, `2,406` merged `quad-pipelines.txt` keys, `25,893` DXBC containers in `created-shaders.bin`, `92,095` `created-pipelines.bin` records).
 - **Generated & verified artifacts (`--verify`):** **`166,557` `.blob`s** (`11.59 GiB`, `0` corrupt, `0` missing) + **`30,032` DXIL shaders** (`1.251 GiB`, `0` corrupt) + **`warm-manifest-v1.bin`** (`94,492` entries, `3,023,784` bytes).
 - **Windows driver cache (`%LOCALAPPDATA%\D3DSCache\`):** grew from `23.217 GiB` to **`25.645 GiB`** (`+2.428 GiB` compiled specifically for `1.2.4.1\bin\larp.exe`).
-- *Benchmark methodology note:* active batch runtime was `3,450 s` (`57m 30s`), however a concurrent VM was active on the host during early Phase 1, so that run's wall-clock duration should not be used as a clean speed benchmark vs the `3,570 s` `v1.2.3` baseline.
+- *Methodology note:* active batch runtime was `3,450 s` (`57m 30s`), however a concurrent VM was active during early Phase 1, so that run's wall-clock duration should not be compared as a clean speed benchmark against the `3,570 s` `v1.2.3` baseline.
+
+---
+
+## 8. Credits, Indirect Contributors & Referenced Upstream PRs / Issues
+
+This personal build stands directly on the work of the upstream **[`larpcity/larp`](https://github.com/larpcity/larp)** maintainers and community contributors. Every upstream Pull Request and Issue below was used as a direct source, cherry-pick, or technical reference (indirect contributors):
+
+### Upstream Issues Referenced
+| Issue | Topic | How It Informed This Edition |
+|---|---|---|
+| [larpcity/larp#433](https://github.com/larpcity/larp/issues/433) | NVIDIA stale user-data / black flickering objects | Motivated integrating [PR #2811](https://github.com/larpcity/larp/pull/2811) (`USER_ZERO` dynamic row indexing). |
+| [larpcity/larp#1811](https://github.com/larpcity/larp/issues/1811) | Upscaler render scale > 2/3 artifacts/limits | Added startup/runtime warning when render scale exceeds `2/3`. |
+| [larpcity/larp#2512](https://github.com/larpcity/larp/issues/2512) | NVIDIA 4 GB global shader disk cache eviction stalls | Motivated NvAPI `0x00AC8497` detection, `nv-profile --cache-unlimited`, advisor warning, and 1-click Admin fix script. |
+
+### Upstream Pull Requests Cherry-Picked, Merged or Referenced
+| PR | Category | Contribution Summary |
+|---|---|---|
+| [larpcity/larp#709](https://github.com/larpcity/larp/pull/709) | Stability | Wrap range allocator slot ensure in its own lock. |
+| [larpcity/larp#1230](https://github.com/larpcity/larp/pull/1230) | CPU Perf | Skip submitting untouched empty command lists to `ExecuteCommandLists`. |
+| [larpcity/larp#1416](https://github.com/larpcity/larp/pull/1416) | DLSS / NIS | Non-finite scalar & linear HDR sanitization in DLSS and NIS. |
+| [larpcity/larp#1448](https://github.com/larpcity/larp/pull/1448) | CPU Perf | Fast-path `execute_own` and skip redundant backbuffer barrier on present. |
+| [larpcity/larp#1557](https://github.com/larpcity/larp/pull/1557) | CPU Perf | Deduplicate redundant fixed-function state calls and avoid depth-bounds `QI`. |
+| [larpcity/larp#1558](https://github.com/larpcity/larp/pull/1558) | DLSS | Optional `0xD8` reactive bias mask toggle (`LARP_DLSS_BIAS_MASK`). |
+| [larpcity/larp#1716](https://github.com/larpcity/larp/pull/1716) | Memory / Texture | Macro-tile cache-line coalesced detile/tile and static swizzle LUTs. |
+| [larpcity/larp#1717](https://github.com/larpcity/larp/pull/1717) | Memory / VRAM | Place small GPU-owned host copies in shared heaps. |
+| [larpcity/larp#1760](https://github.com/larpcity/larp/pull/1760) | Saves | XGameSave reliability and crash-recovery improvements. |
+| [larpcity/larp#2007](https://github.com/larpcity/larp/pull/2007) | Pipeline Cache | `warm-manifest-v1.bin`, seeded catalog index, cached root signatures, worker boosts. |
+| [larpcity/larp#2014](https://github.com/larpcity/larp/pull/2014) | Streamline / VRAM | Streamline integration and VRAM stability improvements. |
+| [larpcity/larp#2111](https://github.com/larpcity/larp/pull/2111) | DLSS | Crop grid padding past output aspect (`LARP_DLSS_CROP_PADDING`). |
+| [larpcity/larp#2233](https://github.com/larpcity/larp/pull/2233) | Shader Compiler | 27% faster wave32 `larp-shader` translation. |
+| [larpcity/larp#2288](https://github.com/larpcity/larp/pull/2288) | Stability | Use `wrapping_mul` in `clwb_loop` emulation to prevent overflow crash. |
+| [larpcity/larp#2514](https://github.com/larpcity/larp/pull/2514) | Pipeline Cache | Persist compiled pipelines on F10 Restart, title exit, and console close. |
+| [larpcity/larp#2537](https://github.com/larpcity/larp/pull/2537) | Memory | Drop reallocated big block entry before inner `realloc` frees it. |
+| [larpcity/larp#2549](https://github.com/larpcity/larp/pull/2549) | Shaders (Wave32) | Mark see-through tiled shadow shaders as `Rule::LanePairs` on 32-lane GPUs. |
+| [larpcity/larp#2586](https://github.com/larpcity/larp/pull/2586) | Shaders (Wave32) | Add remaining `CS_ShadowRenderTiled*` variants to `Rule::LanePairs`. |
+| [larpcity/larp#2650](https://github.com/larpcity/larp/pull/2650) | Frame Generation | Normalize native DLSS-G frame-generation motion vector scales. |
+| [larpcity/larp#2673](https://github.com/larpcity/larp/pull/2673) | Pipeline Cache | Opt-in async compilation for non-lasting graphics pipelines after world load (`LARP_ASYNC_PIPELINES`). |
+| [larpcity/larp#2785](https://github.com/larpcity/larp/pull/2785) | GPU / VRAM | Settle GPU at frame reset before rebuild allocates (`LARP_RESET_SETTLE`). |
+| [larpcity/larp#2811](https://github.com/larpcity/larp/pull/2811) | Shaders (NVIDIA) | Fix reading user data at an unknown row on NVIDIA (`USER_ZERO` dynamic indexing). |
+| [larpcity/larp#2813](https://github.com/larpcity/larp/pull/2813) | HLE / Timers | Opt-in 0.5 ms Windows timer resolution and high-resolution short `Sleep(1)` (`LARP_TIMER_RES_500US`, `LARP_SHORT_SLEEP_US`). |

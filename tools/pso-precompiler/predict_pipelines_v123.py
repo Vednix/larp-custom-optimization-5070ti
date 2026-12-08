@@ -28,12 +28,24 @@ from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEPS_DIR = TOOLS_DIR / "blake3_deps"
-if str(DEPS_DIR) not in sys.path:
-    sys.path.insert(0, str(DEPS_DIR))
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from blake3 import blake3  # noqa: E402
+try:
+    from blake3 import blake3  # noqa: E402
+except ImportError:
+    sys.modules.pop("blake3", None)
+    if DEPS_DIR.is_dir() and str(DEPS_DIR) not in sys.path:
+        sys.path.append(str(DEPS_DIR))
+    try:
+        from blake3 import blake3  # noqa: E402
+    except ImportError as _b3_err:
+        raise ImportError(
+            f"blake3 nao encontrado para este Python ({sys.executable} / "
+            f"{sys.version_info.major}.{sys.version_info.minor}). "
+            f'Instale com: "{sys.executable}" -m pip install blake3'
+        ) from _b3_err
+
 import inspect_rpf9_pso  # noqa: E402
 
 TAG_PSOS = b"VICPSOS1"

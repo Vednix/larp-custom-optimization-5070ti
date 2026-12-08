@@ -38,22 +38,49 @@ STOP_REQ = EVIDENCE / "stop.request"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-for _p in (ROOT, TOOLS, TOOLS / "blake3_deps"):
+for _p in (ROOT, TOOLS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from blake3 import blake3  # noqa: E402
+_DEPS_DIR = TOOLS / "blake3_deps"
+try:
+    from blake3 import blake3  # noqa: E402
+except ImportError:
+    sys.modules.pop("blake3", None)
+    if _DEPS_DIR.is_dir() and str(_DEPS_DIR) not in sys.path:
+        sys.path.append(str(_DEPS_DIR))
+    try:
+        from blake3 import blake3  # noqa: E402
+    except ImportError as _b3_err:
+        raise ImportError(
+            f"blake3 nao encontrado para este Python ({sys.executable} / "
+            f"{sys.version_info.major}.{sys.version_info.minor}). "
+            f'Instale com: "{sys.executable}" -m pip install blake3'
+        ) from _b3_err
+
 import predict_pipelines_v123 as pred  # noqa: E402
 
 
 def get_title_exe() -> tuple[Path, Path]:
+    candidates: list[Path] = []
+    if GAME_DIR_FILE.is_file():
+        raw = GAME_DIR_FILE.read_text(encoding="utf-8-sig").splitlines()
+        if raw and raw[0].strip():
+            p = Path(raw[0].strip())
+            candidates.append(p)
+            # Portable / Windows To Go drive-letter remap (e.g. E:\... -> C:\... or G:\...)
+            if p.drive and ROOT.drive and p.drive.upper() != ROOT.drive.upper():
+                candidates.append(Path(ROOT.drive + str(p)[len(p.drive):]))
+    candidates.extend([ROOT.parent, ROOT.parent.parent, ROOT.parent.parent.parent])
+    for cand in candidates:
+        title = cand / "game_scarlett_master.exe"
+        if title.is_file():
+            return cand, title
     if not GAME_DIR_FILE.is_file():
         raise FileNotFoundError(f"game-dir.txt nao encontrado em {ROOT}")
-    game_dir = Path(GAME_DIR_FILE.read_text(encoding="utf-8-sig").splitlines()[0].strip())
-    title = game_dir / "game_scarlett_master.exe"
-    if not title.is_file():
-        raise FileNotFoundError(f"Executavel do jogo nao encontrado: {title}")
-    return game_dir, title
+    raise FileNotFoundError(
+        f"Executavel do jogo nao encontrado (game-dir.txt aponta para {candidates[0] if candidates else '?'})."
+    )
 
 
 def atomic(path: Path, data: bytes) -> None:

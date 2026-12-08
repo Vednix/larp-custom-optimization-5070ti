@@ -529,12 +529,18 @@ def has_warm_manifest() -> bool:
 
 
 def has_blake3() -> bool:
-    if TOOLS_DEPS.is_dir() and str(TOOLS_DEPS) not in sys.path:
-        sys.path.insert(0, str(TOOLS_DEPS))
     try:
-        import blake3  # noqa: F401
+        from blake3 import blake3 as _b3  # noqa: F401
         return True
     except ImportError:
+        sys.modules.pop("blake3", None)
+    if TOOLS_DEPS.is_dir() and str(TOOLS_DEPS) not in sys.path:
+        sys.path.append(str(TOOLS_DEPS))
+    try:
+        from blake3 import blake3 as _b3  # noqa: F401
+        return True
+    except ImportError:
+        sys.modules.pop("blake3", None)
         return False
 
 
@@ -1393,11 +1399,32 @@ class LauncherApp:
         self._nv_recheck.set()
         self.refresh_env_labels()
 
+    def _resolve_game_dir(self) -> Path | None:
+        candidates: list[Path] = []
+        if GAME_DIR_TXT.is_file():
+            lines = GAME_DIR_TXT.read_text(encoding="utf-8-sig", errors="ignore").splitlines()
+            if lines and lines[0].strip():
+                p = Path(lines[0].strip())
+                candidates.append(p)
+                if p.drive and ROOT.drive and p.drive.upper() != ROOT.drive.upper():
+                    candidates.append(Path(ROOT.drive + str(p)[len(p.drive):]))
+        candidates.extend([ROOT.parent, ROOT.parent.parent, ROOT.parent.parent.parent])
+        for cand in candidates:
+            if (cand / "game_scarlett_master.exe").is_file() and (cand / "shaders.rpf").is_file():
+                # Auto-heal game-dir.txt if drive letter changed (e.g. Windows To Go / external SSD)
+                try:
+                    cur = GAME_DIR_TXT.read_text(encoding="utf-8-sig", errors="ignore").splitlines()[0].strip() if GAME_DIR_TXT.is_file() else ""
+                    if cur != str(cand):
+                        GAME_DIR_TXT.write_text(str(cand) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+                return cand
+        return None
+
     def refresh_env_labels(self) -> None:
-        gdir = GAME_DIR_TXT.read_text(encoding="utf-8-sig").splitlines()[0].strip() if GAME_DIR_TXT.is_file() else ""
-        gp = Path(gdir) if gdir else None
-        if gp and (gp / "game_scarlett_master.exe").is_file() and (gp / "shaders.rpf").is_file():
-            self.lbl_game.config(text=self.t("game_ok").format(dir=gdir), fg="#7ee787")
+        gp = self._resolve_game_dir()
+        if gp:
+            self.lbl_game.config(text=self.t("game_ok").format(dir=str(gp)), fg="#7ee787")
         else:
             self.lbl_game.config(text=self.t("game_bad"), fg="#f85149")
 
@@ -1441,7 +1468,7 @@ class LauncherApp:
         chosen = filedialog.askdirectory(title="Select GTA VI dump folder (with game_scarlett_master.exe)")
         if not chosen:
             return
-        GAME_DIR_TXT.write_text(chosen + "\n", encoding="ascii")
+        GAME_DIR_TXT.write_text(chosen + "\n", encoding="utf-8")
         self.refresh_env_labels()
 
     def find_file(self, *rel_candidates: tuple[str, ...]) -> Path | None:
