@@ -85,6 +85,8 @@
   "upsc_lbl": "Escalador:",
   "fg_lbl": "Frame Gen:",
   "fps_lbl": "FPS obj.:",
+  "chk_high_prio": "Prioridad Alta de CPU (solo en juego)",
+  "chk_no_reverb": "Bypass Reverb CPU (LARP_DSP_REVERB=0)",
   "btn_sx": "Jugar — Xbox Series X",
   "btn_ss": "Jugar — Xbox Series S",
   "btn_console": "Consola / Log",

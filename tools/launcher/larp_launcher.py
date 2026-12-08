@@ -198,6 +198,8 @@ DEFAULT_EN: dict[str, str] = {
     "upsc_lbl": "Upscaler Mode:",
     "fg_lbl": "Frame Gen:",
     "fps_lbl": "Target FPS:",
+    "chk_high_prio": "High CPU Priority (gameplay only)",
+    "chk_no_reverb": "CPU Reverb Bypass (LARP_DSP_REVERB=0)",
     "btn_sx": "Play — Xbox Series X",
     "btn_ss": "Play — Xbox Series S",
     "btn_console": "Console / Log",
@@ -1120,8 +1122,25 @@ class LauncherApp:
         self.fps_combo.pack(side="left")
         self.fps_combo.bind("<<ComboboxSelected>>", lambda _e: write_fps_cap(self.fps_var.get()))
 
+        opt_row = tk.Frame(self.f_play, bg="#1b2029")
+        opt_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self.high_prio_var = tk.BooleanVar(value=self.prefs.get("high_priority", "1") != "0")
+        self.chk_high_prio = tk.Checkbutton(
+            opt_row, variable=self.high_prio_var, command=self._save_play_toggles,
+            bg="#1b2029", fg="#e6edf3", selectcolor="#232a36",
+            activebackground="#1b2029", activeforeground="#e6edf3", font=("Segoe UI", 9),
+        )
+        self.chk_high_prio.pack(side="left", padx=(0, 16))
+        self.no_reverb_var = tk.BooleanVar(value=self.prefs.get("no_reverb", "0") == "1")
+        self.chk_no_reverb = tk.Checkbutton(
+            opt_row, variable=self.no_reverb_var, command=self._save_play_toggles,
+            bg="#1b2029", fg="#e6edf3", selectcolor="#232a36",
+            activebackground="#1b2029", activeforeground="#e6edf3", font=("Segoe UI", 9),
+        )
+        self.chk_no_reverb.pack(side="left")
+
         pl_row = tk.Frame(self.f_play, bg="#1b2029")
-        pl_row.grid(row=3, column=0, columnspan=4, sticky="ew")
+        pl_row.grid(row=4, column=0, columnspan=4, sticky="ew")
         self.btn_sx = self.make_btn(pl_row, "#238636", lambda: self.launch_game(False))
         self.btn_sx.pack(side="left", padx=(0, 8))
         self.btn_ss = self.make_btn(pl_row, "#2ea043", lambda: self.launch_game(True))
@@ -1264,6 +1283,8 @@ class LauncherApp:
         self.lbl_upsc.config(text=self.t("upsc_lbl"))
         self.lbl_fg.config(text=self.t("fg_lbl"))
         self.lbl_fps.config(text=self.t("fps_lbl"))
+        self.chk_high_prio.config(text=self.t("chk_high_prio"))
+        self.chk_no_reverb.config(text=self.t("chk_no_reverb"))
         self.btn_sx.config(text=self.t("btn_sx"))
         self.btn_ss.config(text=self.t("btn_ss"))
         self.btn_console.config(text=self.t("btn_console"))
@@ -1664,6 +1685,11 @@ class LauncherApp:
         if p:
             subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=p.parent)
 
+    def _save_play_toggles(self) -> None:
+        self.prefs["high_priority"] = "1" if self.high_prio_var.get() else "0"
+        self.prefs["no_reverb"] = "1" if self.no_reverb_var.get() else "0"
+        save_prefs(self.prefs)
+
     def launch_game(self, series_s: bool) -> None:
         info, mtime = read_json_safe(PROGRESS_JSON)
         comp, game = compiler_or_game_running_fast(info, mtime)
@@ -1682,6 +1708,10 @@ class LauncherApp:
             args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(LAUNCH_PS1)]
             if series_s:
                 args.append("-SeriesS")
+            if self.high_prio_var.get():
+                args.append("-HighPriority")
+            if self.no_reverb_var.get():
+                args.append("-NoReverb")
             t0 = time.monotonic()
             proc = subprocess.Popen(
                 args, cwd=ROOT,
