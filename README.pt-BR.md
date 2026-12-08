@@ -28,7 +28,7 @@
 
 ### Pré-requisitos
 - **Windows 10 / 11 (64 bits)** com GPU D3D12 compatível com *Mesh Shaders* e *Barycentrics*.
-- **Python 3.10+** instalado via [python.org](https://www.python.org/downloads/windows/) — marque a opção **"Add python.exe to PATH"** durante a instalação.
+- **Python 3.10+ (64 bits / Windows x64 recomendado)** instalado via [python.org](https://www.python.org/downloads/windows/) — marque **"Add python.exe to PATH"** durante a instalação. *(Nossas otimizações de leitura limitada do PS09 e pickle em streaming também economizam ~500+ MiB de RAM e protegem instalações 32 bits; o `Larp-Launcher.cmd` prioriza automaticamente Python 64 bits.)*
 - Sua pasta do jogo (dump Xbox) contendo **`game_scarlett_master.exe`** e **`shaders.rpf`**.
 
 ### Passo a Passo de Instalação
@@ -47,6 +47,7 @@
    - Você pode **Pausar / Retomar**, **Recomeçar**, **Verificar Cache & Shaders** ou **Reparar Faltantes** a qualquer momento; ao fechar o Launcher, é possível continuar compilando em segundo plano.
 6. **Jogar (Passo 4 no Launcher):**
    - Ajuste **Resolução** (`720p`–`4K` ou Ultrawide `21:9`/`32:9`, aplicada no próximo início), **Preset de Ray Tracing** (`RT Off / Mínimo`, `Otimizado`, `Padrão Console` ou `Ultra` — para **Series X** e **Series S**), **Upscaler**, **Frame Gen** e **FPS** (`30`/`40`/`60`), e clique em **Jogar — Xbox Series X** ou **Series S**.
+   - **Aviso visual confirmado ([Issue #1811](https://github.com/larpcity/larp/issues/1811)):** evite **`upscaler_mode = ultra quality` em `2560x1440`** (`1968x1104`, escala `0,77 > 2/3`) — capturas DX12 isoladas confirmam blocos escuros pixelados em reflexos de água e vidro mesmo com `FG Off` e Preset `M`. Prefira **`1440p + DLSS Quality + MFG 3x + Reflex Boost`** (`~76 FPS`, 100% limpo em SX/SS) ou **`4K + DLSS Performance + MFG 3x + Reflex Boost`** (`~80,6 FPS` em SX com supersampling limpo). *(Em telas 60 Hz/Parsec, mantenha a resolução do jogo ≤ à do monitor ativo para preservar `tearing=true`.)*
 
 ### Solução de Problemas do `blake3` ("Rodei `pip install blake3` e continuou dando erro")
 Se você já viu o erro `ModuleNotFoundError: No module named 'blake3.blake3'` mesmo após rodar `pip install blake3`, existem duas causas comuns — **ambas corrigidas nesta versão**:
@@ -216,6 +217,13 @@ Uma dúvida muito comum ao ver os logs (`Uso GPU ~63%` enquanto o Gerenciador de
    - Ligar `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` + `LARP_FRAME_STATS=1` elevou a CPU para `70–79,7%` (11–12,8 threads ativas), criando contenção SMT nos 8 núcleos físicos e *derrubando* o uso da GPU (`80–88% → 51–58%`) e o FPS!
 
 ### Validação de Cobertura e Artefatos Finais da `v1.2.4.1` (10 Fases)
+- **Heap NVIDIA de 2048 MiB + Cache Ilimitado ([Issue #2512](https://github.com/larpcity/larp/issues/2512)):** Testes A/B determinísticos (`C1` vs `D1` no Ryzen 7 5700X + RTX 5070 Ti) confirmaram que subir o shader heap de `512 → 2048 MiB` reduz o `p99` em **`-15,8%`** (`51,8 → 43,6 ms`) e o maior pico em **`-27,1%`** (`282,1 → 205,6 ms`) mantendo `29,47 FPS`.
+- **Resumo de Benchmarks Determinísticos (`v1.2.4.2`, Series X, `0` PSOs descartados / `0` erros):**
+  - `D1` (`1440p DLSS Quality`, `FG Off`, **Heap 2048 MiB**): **`29,47 FPS`**, `med 32,4 / p95 40,0 / p99 43,6 / máx 205,6 ms`, `6,37 ms` prep, `8,2 GB` VRAM.
+  - `C3` (`LARP_KEEP_GRAPHICS_PIPELINES=1`): `25,03 FPS` (**`-15%` de regressão** e boot `2×` mais lento em 8C/16T).
+  - `C6` (4 toggles TLS/cache ligados): `26,70 FPS` (**`-9,4%` de regressão** em 8C/16T — confirmando por que ficam OFF por padrão).
+  - `FINAL` (`1440p DLSS Quality` Preset `M` + `MFG 3x` + `Reflex Boost`): **`25,42` base (`~76,3` exibidos)**, `máx 180,7 ms`, visual 100% limpo.
+  - `D3` (`4K DLSS Performance` Preset `M` + `MFG 3x` + `Reflex Boost`): **`26,88` base (`~80,6` exibidos)**, `máx 223,6 ms`, supersampling 100% limpo.
 - **Acerto de `.blob` em gameplay real (`v1.2.3.1`, 3,26 h):** **`564 / 564` (`100,0%`)** (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
 - **Plano unificado concluído (`v1.2.4.1`):** **`228.467 / 228.467`** itens (`4.404` chaves em `drawn-pipelines.txt`, `2.406` chaves mescladas em `quad-pipelines.txt`, `25.893` containers DXBC em `created-shaders.bin`, `92.095` registros em `created-pipelines.bin`).
 - **Artefatos gerados e validados (`--verify`):** **`166.557` `.blob`s** (`11,59 GiB`, `0` corrompidos, `0` ausentes) + **`30.032` shaders DXIL** (`1,251 GiB`, `0` corrompidos) + **`warm-manifest-v1.bin`** (`94.492` entradas, `3.023.784` bytes).

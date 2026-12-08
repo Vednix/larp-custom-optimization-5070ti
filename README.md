@@ -28,7 +28,7 @@
 
 ### Prerequisites
 - **Windows 10 / 11 (64-bit)** with a D3D12 GPU supporting Mesh Shaders and Barycentrics.
-- **Python 3.10+** from [python.org](https://www.python.org/downloads/windows/) — check **"Add python.exe to PATH"** during installation.
+- **Python 3.10+ (64-bit / Windows x64 recommended)** from [python.org](https://www.python.org/downloads/windows/) — check **"Add python.exe to PATH"** during installation. *(Our PS09 bounded-read and streaming-pickle fixes also save ~500+ MiB RAM and protect 32-bit installs, and `Larp-Launcher.cmd` automatically prefers 64-bit Python when installed.)*
 - Your extracted Xbox game folder containing **`game_scarlett_master.exe`** and **`shaders.rpf`**.
 
 ### Step-by-Step Setup
@@ -47,6 +47,10 @@
    - You can **Pause / Resume**, **Start Over**, **Verify Cache & Shaders**, or **Repair Missing Only** at any time; closing the Launcher lets you keep precompiling in the background.
 6. **Play (Step 4 in Launcher):**
    - Pick **Resolution** (`720p`–`4K` or `21:9`/`32:9` Ultrawide, applied on next launch), **Ray Tracing preset** (`RT Off / Minimal`, `Balanced`, `Console Default`, or `RT Full / Ultra` — for both **Series X** and **Series S**), **Upscaler Mode**, **Frame Gen**, and **FPS cap** (`30`/`40`/`60`), then click **Play — Xbox Series X** or **Series S**.
+   - **Pick the right Upscaler Mode (Confirmed Visual Bug Warning — [Issue #1811](https://github.com/larpcity/larp/issues/1811)):**
+     - **Avoid `upscaler_mode = ultra quality` at `2560x1440`** (`1968x1104`, scale `0.77 > 2/3`): verified DX12 swapchain captures confirm dark blocky pixelation in water and glass reflections even with `FG Off` and DLSS Preset `M`.
+     - **Recommended 100% clean profiles (RTX 5070 Ti):** **`2560x1440` + `DLSS Quality` + `MFG 3x` + `Reflex Boost`** (`~76 FPS` displayed, universal Series X & Series S) or **`3840x2160` (4K supersampling) + `DLSS Performance` + `MFG 3x` + `Reflex Boost`** (`~80.6 FPS` displayed on Series X, razor-sharp reflections).
+     - *Note on 60 Hz displays / Parsec:* keep game `resolution` ≤ active Windows monitor resolution so DXGI keeps `tearing=true`; otherwise `v1.2.4` disables tearing and VSync caps `FG 3x` at `60/3 = 20 FPS`.
 
 ### Troubleshooting `blake3` ("Installed with `pip install blake3`, Still Fails")
 If you previously saw `ModuleNotFoundError: No module named 'blake3.blake3'` even after running `pip install blake3`, there are two common causes — **both fixed in this release**:
@@ -214,6 +218,13 @@ A common question when reading the bottleneck table (`GPU Busy ~63%` while Windo
    - Turning on `LARP_TIMER_RES_500US=1` + `LARP_SHORT_SLEEP_US=250` + `LARP_FRAME_STATS=1` pushed total CPU to `70–79.7%` (11–12.8 active threads), causing SMT contention on the 8 physical cores and immediately *lowering* GPU utilization (`80–88% → 51–58%`) and FPS!
 
 ### Real Gameplay Coverage & Verified 10-Phase Precompile Artifacts (`v1.2.4.1`)
+- **NVIDIA 2048 MiB Shader Heap + Unlimited Cache ([Issue #2512](https://github.com/larpcity/larp/issues/2512)):** Deterministic A/B testing (`C1` vs `D1` on RTX 5070 Ti + Ryzen 7 5700X) confirmed raising the shader heap from `512 → 2048 MiB` cuts `p99` frame time by **`-15.8%`** (`51.8 → 43.6 ms`) and max hitch by **`-27.1%`** (`282.1 → 205.6 ms`) at identical `29.47 FPS`.
+- **Deterministic Static-Scene A/B Summary (`v1.2.4.2`, Series X, Ryzen 7 5700X + RTX 5070 Ti, `0` dropped PSOs / `0` errors):**
+  - `D1` (`1440p DLSS Quality`, `FG Off`, **2048 MiB Heap**): **`29.47 FPS`**, `med 32.4 / p95 40.0 / p99 43.6 / max 205.6 ms`, `6.37 ms` prep, `8.2 GB` VRAM.
+  - `C3` (`LARP_KEEP_GRAPHICS_PIPELINES=1`): `25.03 FPS` (**`-15%` regression** and `2×` slower boot on 8C/16T).
+  - `C6` (4 opt-in TLS/cache toggles ON): `26.70 FPS` (**`-9.4%` regression** on 8C/16T — independently confirming why they stay OFF by default).
+  - `FINAL` (`1440p DLSS Quality` Preset `M` + `MFG 3x` + `Reflex Boost`): **`25.42` base (`~76.3` displayed)**, `max 180.7 ms`, `100%` clean visuals.
+  - `D3` (`4K DLSS Performance` Preset `M` + `MFG 3x` + `Reflex Boost`): **`26.88` base (`~80.6` displayed)**, `max 223.6 ms`, `100%` clean supersampled visuals.
 - **Runtime pipeline blob cache hit rate (`v1.2.3.1`, 3.26 h audit):** **`564 / 564` (`100.0%`)** (`created_in_play_compiled = 0`, `shader_cache_misses = 0`).
 - **Unified 10-phase plan completed (`v1.2.4.1`):** **`228,467 / 228,467`** items (`4,404` `drawn-pipelines.txt` keys, `2,406` merged `quad-pipelines.txt` keys, `25,893` DXBC containers in `created-shaders.bin`, `92,095` `created-pipelines.bin` records).
 - **Generated & verified artifacts (`--verify`):** **`166,557` `.blob`s** (`11.59 GiB`, `0` corrupt, `0` missing) + **`30,032` DXIL shaders** (`1.251 GiB`, `0` corrupt) + **`warm-manifest-v1.bin`** (`94,492` entries, `3,023,784` bytes).

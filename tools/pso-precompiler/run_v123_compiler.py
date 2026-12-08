@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import hashlib
 import json
 import os
@@ -183,8 +184,33 @@ def count_shader_dxils(sh_dir: Path) -> int:
 def find_prod_scope() -> Path | None:
     if not PIPELINES.is_dir():
         return None
-    matches = sorted(PIPELINES.glob("blobs-windows-*-plain"))
-    return matches[0] if matches else None
+    matches = [p for p in PIPELINES.glob("blobs-windows-*-plain") if p.is_dir()]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+
+    def _scope_rank(d: Path) -> tuple[float, int]:
+        wm = d / "warm-manifest-v1.bin"
+        latest = wm.stat().st_mtime if wm.is_file() else d.stat().st_mtime
+        count = 0
+        try:
+            with os.scandir(d) as top:
+                for sub in top:
+                    if sub.is_dir() and len(sub.name) == 2:
+                        try:
+                            st = sub.stat()
+                            if st.st_mtime > latest:
+                                latest = st.st_mtime
+                        except OSError:
+                            pass
+                        with os.scandir(sub.path) as files:
+                            count += sum(1 for f in files if f.is_file() and not f.name.endswith(".tmp"))
+        except OSError:
+            pass
+        return (latest, count)
+
+    return max(matches, key=_scope_rank)
 
 
 def verify_blob(data: bytes) -> bool:
@@ -507,12 +533,16 @@ def load_or_build_plan(
     input_sig = hashlib.sha256("\n".join(sig_parts).encode("utf-8")).hexdigest()
 
     if not force_rebuild and plan_cache_path.is_file():
+        cached = None
         try:
-            cached = pickle.loads(plan_cache_path.read_bytes())
-            if cached.get("input_sig") == input_sig:
+            with plan_cache_path.open("rb") as f:
+                cached = pickle.load(f)
+            if isinstance(cached, dict) and cached.get("input_sig") == input_sig:
                 return cached["plan"], cached["plan_sha256"]
         except Exception:
             pass
+        cached = None
+        gc.collect()
 
     plan = pred.build_all_phases(ROOT, game_dir)
     h = hashlib.sha256()
@@ -525,7 +555,17 @@ def load_or_build_plan(
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     save_json(PLAN_JSON, {**plan["summary"], "plan_sha256": plan_sha})
     try:
-        atomic(plan_cache_path, pickle.dumps({"input_sig": input_sig, "plan_sha256": plan_sha, "plan": plan}))
+        temp = plan_cache_path.with_suffix(plan_cache_path.suffix + ".new")
+        with temp.open("wb") as f:
+            pickle.dump({"input_sig": input_sig, "plan_sha256": plan_sha, "plan": plan}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        for attempt in range(10):
+            try:
+                os.replace(temp, plan_cache_path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.15)
     except Exception:
         pass
     return plan, plan_sha
@@ -908,7 +948,7 @@ def main() -> int:
                 {
                     "phase": "Aguardando o jogo fechar",
                     "phase_index": 0,
-                    "phase_total": 7,
+                    "phase_total": 10,
                     "phase_title": "Preparando plano de compilacao",
                     "done": 0,
                     "total": 0,
@@ -926,7 +966,7 @@ def main() -> int:
             {
                 "phase": "Analisando evidencias e gerando fila",
                 "phase_index": 0,
-                "phase_total": 7,
+                "phase_total": 10,
                 "phase_title": "Carregando catalogos e padroes",
                 "done": 0,
                 "total": 0,
@@ -1384,13 +1424,14 @@ def main() -> int:
         )
         return 0
     except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         prev = json.loads(STATE.read_text(encoding="utf-8")) if STATE.is_file() else {}
         save_json(
             STATE,
             {
                 **prev,
                 "phase": "Interrompida",
-                "error": str(exc),
+                "error": err_msg,
                 "updated": datetime.now().isoformat(timespec="seconds"),
             },
         )

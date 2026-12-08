@@ -62,13 +62,15 @@ def find_ps09(archive):
     raise ValueError("Nenhum PS09 em blocos zlib alinhados foi encontrado.")
 
 
-def read_ps09(archive, start, total):
-    output = bytearray()
+def read_ps09(archive, start, total, max_bytes=None):
+    limit = total if max_bytes is None else min(total, max_bytes)
+    output = bytearray(limit)
+    written = 0
     offset = start
     blocks = 0
-    while len(output) < total:
+    while written < limit:
         chunk = archive[offset:offset + PAGE_BYTES * 2]
-        expected = min(PAGE_BYTES, total - len(output))
+        expected = min(PAGE_BYTES, total - written)
         decoder = zlib.decompressobj()
         try:
             block = decoder.decompress(chunk, expected + 1)
@@ -77,7 +79,9 @@ def read_ps09(archive, start, total):
         if not decoder.eof or len(block) != expected:
             raise ValueError(f"Tamanho inesperado do bloco PS09 em 0x{offset:x}.")
         offset = align16(offset + len(chunk) - len(decoder.unused_data))
-        output.extend(block)
+        take = min(len(block), limit - written)
+        output[written:written + take] = block[:take]
+        written += take
         blocks += 1
     return output, blocks
 

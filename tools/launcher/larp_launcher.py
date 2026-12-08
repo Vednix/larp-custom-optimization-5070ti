@@ -14,9 +14,11 @@ import ctypes
 from ctypes import wintypes
 import json
 import locale
+import msvcrt
 import os
 import queue
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -108,6 +110,7 @@ DEFAULT_EN: dict[str, str] = {
     "game_ok": "● Game folder OK: {dir} (shaders.rpf ready)",
     "game_bad": "✖ Game folder missing or invalid (select folder with game_scarlett_master.exe + shaders.rpf)",
     "b3_ok": "● Python BLAKE3: OK — used to compute LARP shader IDs and verify .blob cache integrity",
+    "b3_ok_32bit": "▲ Python 32-bit detected (BLAKE3 OK) — 64-bit Python recommended to avoid MemoryError",
     "b3_miss": "▲ Python BLAKE3: MISSING — required for shader IDs & .blob integrity checks (click to install)",
     "nv_checking": "⏳ NVIDIA driver: checking NvAPI profile...",
     "nv_ok": "● NVIDIA: 2048 MiB Heap OK | Global Shader Cache: Unlimited",
@@ -133,8 +136,10 @@ DEFAULT_EN: dict[str, str] = {
     "btn_repair": "Repair Missing Only",
     "btn_prog": "Detailed Monitor",
     "pre_idle": "Ready (idle)",
+    "pre_analyzing": "Analyzing catalogs & building queue ({phase})...",
     "pre_run": "Compiling: Phase {idx}/{tot} ({pct:.1f}%)",
     "pre_paused": "Paused at Phase {idx}/{tot} ({pct:.1f}%) — ready to resume",
+    "pre_err": "Precompilation failed ({err}) — see Console / compiler.log",
     "pre_done": "Precompilation finished! Cache sealed ({manifest}).",
     "close_comp_title": "Precompilation Running in Background",
     "close_comp_msg": (
@@ -219,6 +224,7 @@ DEFAULT_EN: dict[str, str] = {
     "footer_playing": "Game running ({console}) — closing Launcher keeps the game open",
     "footer_exited_ok": "{console} closed cleanly (exit code 0, {dur})",
     "footer_exited_err": "{console} exited with code {code} ({dur}) — Console opened",
+    "footer_comp_err": "Precompiler exited with code {code} — Console (compiler.log) opened",
     "tip_game": "Folder containing game_scarlett_master.exe and shaders.rpf (saved to game-dir.txt).",
     "tip_nv": "Checks 2048 MiB shader heap and NVIDIA 4 GB global disk cache cap (0x00AC8497).",
     "tip_b3": "BLAKE3 hashes every shader ID, PSO key, and .blob checksum (VICBLOB1) during offline verification.",
@@ -326,13 +332,35 @@ def larp_exe_running_fast() -> bool:
         _k32.CloseHandle(snap)
 
 
+def worker_lock_held_fast() -> bool:
+    if not WORKER_LOCK.is_file():
+        return False
+    try:
+        with WORKER_LOCK.open("r+b") as f:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+
+
 def compiler_or_game_running_fast(prog_info: dict | None = None, prog_mtime: float | None = None) -> tuple[bool, bool]:
     game = larp_exe_running_fast()
+    if worker_lock_held_fast():
+        return True, game
     comp = False
     if WORKER_LOCK.is_file() and prog_info is not None and prog_mtime is not None:
         ph = prog_info.get("phase", "")
         if ph in ("Compilando", "Repetindo lote", "Analisando evidencias e gerando fila", "Aguardando o jogo fechar"):
-            if (time.time() - prog_mtime) < 45.0:
+            if (time.time() - prog_mtime) < 10.0:
                 comp = True
     return comp, game
 
@@ -1429,8 +1457,12 @@ class LauncherApp:
             self.lbl_game.config(text=self.t("game_bad"), fg="#f85149")
 
         b3_ok = has_blake3()
+        is_64bit = (struct.calcsize("P") * 8) >= 64
         if b3_ok:
-            self.lbl_b3.config(text=self.t("b3_ok"), fg="#7ee787")
+            if is_64bit:
+                self.lbl_b3.config(text=self.t("b3_ok"), fg="#7ee787")
+            else:
+                self.lbl_b3.config(text=self.t("b3_ok_32bit"), fg="#f0883e")
             if self._b3_visible is not False:
                 self.btn_b3.grid_remove()
                 self._b3_visible = False
@@ -1521,7 +1553,7 @@ class LauncherApp:
         if extra_args:
             cmd.extend(extra_args)
         log_fp = COMPILER_LOG.open("wb")
-        subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=script.parent,
             stdout=log_fp,
@@ -1529,6 +1561,13 @@ class LauncherApp:
             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
         )
         log_fp.close()
+
+        def watch_compiler() -> None:
+            rc = proc.wait()
+            if rc != 0:
+                self._ui_queue.put(("compile_exit", str(rc), "", True))
+
+        threading.Thread(target=watch_compiler, daemon=True).start()
         return True
 
     def start_or_resume_all(self) -> None:
@@ -1739,6 +1778,9 @@ class LauncherApp:
                 else:
                     self.set_footer(self.t("footer_exited_err").format(console=arg1, code=rc_s, dur=dur), "#ff7b72")
                     self.open_console("play")
+            elif kind == "compile_exit":
+                self.set_footer(self.t("footer_comp_err").format(code=arg1), "#ff7b72")
+                self.open_console("comp")
             elif kind == "save_done":
                 self._reload_ini_controls()
                 self.set_footer(self.t("footer_ready"))
@@ -1794,6 +1836,16 @@ class LauncherApp:
                     resumable = True
                     self.bar_pre.config(value=pct)
                     self.lbl_pre_status.config(text=self.t("pre_paused").format(idx=p_idx, tot=p_tot, pct=pct), fg="#d29922")
+                elif ph == "Interrompida" and not comp_running:
+                    resumable = 0 < done < tot
+                    err_txt = str(info.get("error") or "see compiler.log").strip()
+                    if len(err_txt) > 90:
+                        err_txt = err_txt[:87] + "..."
+                    self.bar_pre.config(value=pct)
+                    self.lbl_pre_status.config(text=self.t("pre_err").format(err=err_txt), fg="#ff7b72")
+                elif comp_running and ph in ("Analisando evidencias e gerando fila", "Aguardando o jogo fechar"):
+                    self.bar_pre.config(value=pct)
+                    self.lbl_pre_status.config(text=self.t("pre_analyzing").format(phase=ph), fg="#58d8b0")
                 elif comp_running or ph == "Compilando":
                     self.bar_pre.config(value=pct)
                     self.lbl_pre_status.config(text=self.t("pre_run").format(idx=p_idx, tot=p_tot, pct=pct), fg="#58d8b0")
