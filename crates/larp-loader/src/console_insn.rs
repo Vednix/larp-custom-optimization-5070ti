@@ -429,6 +429,13 @@ impl Regions {
         Some(slot.1)
     }
 
+    /// Slots holding a region with answers left: the regions the thread
+    /// remembers at once (diagnostics).
+    #[cfg(any(feature = "diagnostics", test))]
+    fn live(&self) -> usize {
+        self.slots.iter().filter(|s| s.2 > 0).count()
+    }
+
     fn remember(&mut self, start: u64, end: u64) {
         let i = self
             .slots
@@ -607,6 +614,56 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
+/// How [`DecodedCache`] served the exceptions [`emulate`] handled, what
+/// `emulate` cost end to end per kind of lookup, and how many writable
+/// regions one thread remembered at once (diagnostics build only), reported
+/// with the `console instructions` line.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod cache_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    /// Found in the cache, signature matched.
+    pub(super) const HIT: usize = 0;
+    /// Decoded, then cached.
+    pub(super) const MISS: usize = 1;
+    /// Decoded, not cacheable (`clzero`, `clwb`, replaced, short).
+    pub(super) const UNCACHEABLE: usize = 2;
+
+    static COUNT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static NANOS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    /// Most [`super::Regions`] slots one thread held live at once.
+    pub(super) static REGIONS_PEAK: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn record(kind: usize, took: Duration) {
+        if let (Some(count), Some(nanos)) = (COUNT.get(kind), NANOS.get(kind)) {
+            count.fetch_add(1, Relaxed);
+            nanos.fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Relaxed);
+        }
+    }
+
+    pub(super) fn report() {
+        let read = |kind: usize| {
+            let count = COUNT.get(kind).map_or(0, |c| c.load(Relaxed));
+            let nanos = NANOS.get(kind).map_or(0, |n| n.load(Relaxed));
+            (count, nanos.checked_div(count).unwrap_or(0))
+        };
+        let (hits, hit_ns) = read(HIT);
+        let (misses, miss_ns) = read(MISS);
+        let (uncacheable, uncacheable_ns) = read(UNCACHEABLE);
+        tracing::debug!(
+            hits,
+            misses,
+            uncacheable,
+            hit_ns,
+            miss_ns,
+            uncacheable_ns,
+            regions_peak = REGIONS_PEAK.load(Relaxed),
+            "console instruction cache"
+        );
+    }
+}
+
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -624,6 +681,8 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     let rip = ctx.Rip;
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
@@ -674,11 +733,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             decoded
         }
     };
+    #[cfg(feature = "diagnostics")]
+    let lookup = if cached.is_some() {
+        cache_stats::HIT
+    } else if DecodedCache::is_cacheable(decoded) {
+        cache_stats::MISS
+    } else {
+        cache_stats::UNCACHEABLE
+    };
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
+    #[cfg(feature = "diagnostics")]
+    cache_stats::record(lookup, started.elapsed());
     let (name, bit) = op.kind();
     if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
@@ -694,6 +763,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
         );
+        #[cfg(feature = "diagnostics")]
+        cache_stats::report();
     }
     -1
 }
@@ -900,6 +971,8 @@ fn writable_end(at: u64) -> Option<u64> {
     let _ = REGIONS.try_with(|r| {
         if let Ok(mut regions) = r.try_borrow_mut() {
             regions.remember(start, end);
+            #[cfg(feature = "diagnostics")]
+            cache_stats::REGIONS_PEAK.fetch_max(regions.live() as u64, Relaxed);
         }
     });
     Some(end)
@@ -1126,7 +1199,10 @@ mod tests {
             let rip = rip_at(i);
             cache.insert(rip, &RDPRU, classify(&RDPRU, rip));
         }
-        assert_eq!(cache.lookup(rip_at(0), &RDPRU), Some(classify(&RDPRU, rip_at(0))));
+        assert_eq!(
+            cache.lookup(rip_at(0), &RDPRU),
+            Some(classify(&RDPRU, rip_at(0)))
+        );
 
         // Updating an existing slot must keep all 16 entries and preserve FIFO eviction order.
         let updated_rip = rip_at(5);
@@ -1147,7 +1223,10 @@ mod tests {
         cache.insert(rip16, &RDPRU, d16);
         assert_eq!(cache.lookup(rip16, &RDPRU), Some(d16));
         assert_eq!(cache.lookup(rip_at(0), &RDPRU), None);
-        assert_eq!(cache.lookup(rip_at(1), &RDPRU), Some(classify(&RDPRU, rip_at(1))));
+        assert_eq!(
+            cache.lookup(rip_at(1), &RDPRU),
+            Some(classify(&RDPRU, rip_at(1)))
+        );
 
         let rip17 = rip_at(DECODED_SLOTS + 1);
         let d17 = classify(&RDPRU, rip17);
@@ -1188,6 +1267,7 @@ mod tests {
         for i in 0..REGION_SLOTS {
             let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
             regions.remember(start, start + 0x2000);
+            assert_eq!(regions.live(), i + 1);
         }
         for i in 0..REGION_SLOTS {
             let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
