@@ -58,9 +58,18 @@ pub(crate) fn opt_release_held() -> bool {
 }
 
 /// Whether to install the title's native fence wait detour on supported builds.
+/// Defaults to OFF (`false`) unless `LARP_OPT_FENCE_WAIT=1` / `on` because
+/// 1 ms `WaitOnAddress` scheduler sleep timeouts add ~2.0 ms/frame to `non-prep`
+/// on 8C/16T Zen 3 at 100% console draw density.
 pub fn opt_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_FENCE_WAIT")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_owned()))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: title fence wait (LARP_OPT_FENCE_WAIT)");
+        on
+    })
 }
 
 #[inline]

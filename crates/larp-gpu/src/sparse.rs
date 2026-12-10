@@ -320,8 +320,12 @@ impl Sparse {
         // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
         // whole when `None` is returned (zero system RAM commit).
         if class == Class::Geometry {
+            static OPT_WHOLE_GEOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_whole = *OPT_WHOLE_GEOM.get_or_init(|| {
+                std::env::var("LARP_OPT_WHOLE_GEOM").map_or(true, |v| v.trim() != "0")
+            });
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            if allow_whole && geometry_whole_fits(vram) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
