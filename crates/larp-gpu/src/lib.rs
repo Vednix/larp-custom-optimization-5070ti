@@ -72,7 +72,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{opt_fast_subrender, opt_fence_wait};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

@@ -1138,22 +1138,81 @@ impl HostHeap {
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
         // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
+        let found = if !enough {
+            None
+        } else if crate::perf_flags::opt_fast_subrender() {
+            #[inline]
+            fn find_free_run(slice: &[bool], base: usize, n: usize) -> Option<usize> {
+                let len = slice.len();
+                if n > len {
+                    return None;
+                }
+                // SAFETY: `bool` is guaranteed `0u8` or `1u8` in Rust (`#[repr(transparent)]` over 0/1).
+                let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), len) };
+                let mut i = 0usize;
+                let mut run = 0usize;
+                while i + 8 <= len {
+                    let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        if run + 8 >= n {
+                            return Some(base + i - run);
+                        }
+                        run += 8;
+                        i += 8;
+                        continue;
+                    }
+                    if run == 0 && word == 0x0101_0101_0101_0101 {
+                        i += 8;
+                        continue;
+                    }
+                    for b in 0..8 {
+                        if bytes[i + b] != 0 {
+                            run = 0;
+                        } else {
+                            run += 1;
+                            if run == n {
+                                return Some(base + i + b + 1 - n);
+                            }
+                        }
+                    }
+                    i += 8;
+                }
+                while i < len {
+                    if bytes[i] != 0 {
+                        run = 0;
+                    } else {
+                        run += 1;
+                        if run == n {
+                            return Some(base + i + 1 - n);
+                        }
+                    }
+                    i += 1;
+                }
+                None
             }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
+            let split = (*next as usize).min(self.dynamic as usize);
+            let total = self.dynamic as usize;
+            find_free_run(&taken[split..total], split, n)
+                .or_else(|| find_free_run(&taken[..split], 0, n))
+        } else {
+            let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
+            let mut run = 0;
+            let mut found = None;
+            let mut last = usize::MAX;
+            for at in starts.take(self.dynamic as usize) {
+                // A run cannot wrap past the end.
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if taken[at] { 0 } else { run + 1 };
+                if run == n {
+                    found = Some(at + 1 - n);
+                    break;
+                }
             }
-        }
+            found
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);

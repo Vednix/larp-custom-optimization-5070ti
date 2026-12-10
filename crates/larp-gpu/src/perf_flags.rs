@@ -102,6 +102,26 @@ pub(crate) fn opt_shadow_cache() -> bool {
     )
 }
 
+#[inline]
+pub fn opt_fast_subrender() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_SUBRENDER",
+        "zero-alloc pipeline tracking + SWAR dynamic slot scan + per-block global table locks",
+    )
+}
+
+#[inline]
+pub fn opt_nt_safecopy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_NT_SAFECOPY",
+        "AVX2 non-temporal streaming safecopy + prefetch",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

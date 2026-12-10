@@ -68,6 +68,62 @@ std::arch::global_asm!(
     "sub r8, 128",
     "cmp r8, 128",
     "jae 1b",
+    "jmp 10f",
+    ".p2align 4",
+    ".globl larp_read_in_place_nt",
+    "larp_read_in_place_nt:",
+    "cmp r8, 2048",
+    "jae 20f",
+    "cmp r8, 128",
+    "jb 10f",
+    ".p2align 4",
+    "11:",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 11b",
+    "jmp 10f",
+    ".p2align 4",
+    "20:",
+    "test cl, 31",
+    "jz 21f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "neg rax",
+    "and rax, 31",
+    "add rcx, rax",
+    "add rdx, rax",
+    "sub r8, rax",
+    ".p2align 4",
+    "21:",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 21b",
+    "sfence",
     "10:",
     "cmp r8, 64",
     "jb 2f",
@@ -120,6 +176,7 @@ std::arch::global_asm!(
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
+    "sfence",
     "vzeroupper",
     "mov eax, 1",
     "ret",
@@ -186,6 +243,9 @@ std::arch::global_asm!(
     "larp_read_in_place_end:",
     "xor eax, eax",
     "ret",
+    ".globl larp_read_in_place_nt",
+    "larp_read_in_place_nt:",
+    "jmp larp_read_in_place",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
@@ -198,10 +258,21 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_nt(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy body range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn call_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    if crate::perf_flags::opt_nt_safecopy() {
+        unsafe { larp_read_in_place_nt(dst, src, len) }
+    } else {
+        unsafe { larp_read_in_place(dst, src, len) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -401,7 +472,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { call_read_in_place(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -446,7 +517,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { call_read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });

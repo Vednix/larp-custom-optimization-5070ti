@@ -1694,10 +1694,123 @@ extern "system" fn rage_pool_ctor_detour(this: usize, pool_id: u32, cfg: *const 
     }
 }
 
+static WORKSTEAL2_ORIG: AtomicUsize = AtomicUsize::new(0);
+static WORKSTEAL2_CHUNK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+extern "system" fn batch_worksteal2_detour() {
+    use std::sync::atomic::AtomicU32;
+    let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+    let chunk = WORKSTEAL2_CHUNK.load(Ordering::Relaxed).max(1);
+    // SAFETY: verified retail build addresses and exact loop semantics of `0x04E341E0`.
+    unsafe {
+        let cursor = &*((base + 0x093F_3610) as *const AtomicU32);
+        let count_ptr = (base + 0x099F_7074) as *const u32;
+        let array_ptr = (base + 0x099F_7078) as *const *const usize;
+        let fn_lookup: extern "system" fn(u32) -> usize = std::mem::transmute(base + 0x04E3_4260);
+        let fn_work: extern "system" fn(usize) = std::mem::transmute(base + 0x04E3_42B0);
+        loop {
+            let count = *count_ptr;
+            if cursor.load(Ordering::Relaxed) >= count {
+                break;
+            }
+            let start = cursor.fetch_add(chunk, Ordering::Relaxed);
+            if start >= count {
+                break;
+            }
+            let end = start.saturating_add(chunk).min(count);
+            let mut arr = *array_ptr;
+            for idx in start..end {
+                #[cfg(target_arch = "x86_64")]
+                if idx + 4 < end {
+                    let next_obj = *arr.add((idx + 4) as usize);
+                    std::arch::x86_64::_mm_prefetch((next_obj + 0x9c) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                }
+                let obj = *arr.add(idx as usize);
+                let flags = *((obj + 0x9c) as *const u32);
+                if (flags & 0x003E_0000) == 0x0008_0000 {
+                    let target = fn_lookup(flags);
+                    if target != 0 {
+                        fn_work(target);
+                        arr = *array_ptr;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static PREFETCH_ENT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static PREFETCH_ENT_CHUNK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+extern "system" fn prefetch_entities_detour() {
+    use std::sync::atomic::AtomicU32;
+    let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+    let chunk = PREFETCH_ENT_CHUNK.load(Ordering::Relaxed).max(1);
+    // SAFETY: verified retail build addresses and exact bucket/entity vtable loop of `0x02677880`.
+    unsafe {
+        let cursor = &*((base + 0x077A_E1A8) as *const AtomicU32);
+        let groups_ptr = (base + 0x077A_E1C0) as *const u8;
+        let offsets_ptr = (base + 0x077A_E1A0) as *const *const u32;
+        let frame_arg_ptr = (base + 0x077A_E494) as *const u32;
+        let entities_ptr = (base + 0x077A_E190) as *const *const usize;
+        loop {
+            let total_buckets = u32::from(*groups_ptr) * 5;
+            if cursor.load(Ordering::Relaxed) >= total_buckets {
+                break;
+            }
+            let b_start = cursor.fetch_add(chunk, Ordering::Relaxed);
+            if b_start >= total_buckets {
+                break;
+            }
+            let b_end = b_start.saturating_add(chunk).min(total_buckets);
+            for b in b_start..b_end {
+                let total_now = u32::from(*groups_ptr) * 5;
+                if b >= total_now {
+                    return;
+                }
+                let offsets = *offsets_ptr;
+                let edi = *offsets.add(b as usize) as usize;
+                let ebx = *offsets.add((b + 1) as usize) as usize;
+                if ebx <= edi {
+                    continue;
+                }
+                let frame_arg = *frame_arg_ptr;
+                let mut entities = *entities_ptr;
+                for k in edi..ebx {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if k + 8 < ebx {
+                            let e8 = *entities.add(k + 8);
+                            std::arch::x86_64::_mm_prefetch((e8 + 0x28) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                        }
+                        if k + 3 < ebx {
+                            let e3 = *entities.add(k + 3);
+                            let c3 = *((e3 + 0x28) as *const usize);
+                            if c3 != 0 {
+                                std::arch::x86_64::_mm_prefetch(c3 as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                            }
+                        }
+                    }
+                    let rdx = *entities.add(k);
+                    let rcx = *((rdx + 0x28) as *const usize);
+                    if rcx != 0 {
+                        let vt = *(rcx as *const usize);
+                        let target = *((vt + 0x18) as *const usize);
+                        let fn_18: extern "system" fn(usize, usize, u32) = std::mem::transmute(target);
+                        fn_18(rcx, rdx, frame_arg);
+                        entities = *entities_ptr;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD {
         return;
     }
+    WORKSTEAL_BASE.store(base, Ordering::Relaxed);
     if let Ok(v) = std::env::var("LARP_OPT_BATCH_WORKSTEAL")
         && let Ok(chunk) = v.trim().parse::<u32>()
         && (2..=64).contains(&chunk)
@@ -1712,6 +1825,36 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
         } {
             Ok(()) => tracing::info!(chunk, "hook: batch work-stealing detour placed at title+0x04eea9a0"),
             Err(e) => tracing::warn!("hook: batch work-stealing detour not placed: {e}"),
+        }
+    }
+    if let Ok(v) = std::env::var("LARP_OPT_BATCH_WORKSTEAL2")
+        && let Ok(chunk) = v.trim().parse::<u32>()
+        && (2..=128).contains(&chunk)
+    {
+        WORKSTEAL2_CHUNK.store(chunk, Ordering::Relaxed);
+        // `push rsi; sub rsp, 0x20; mov eax, 1` (10 bytes, no RIP-relative).
+        const ENTRY2: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xB8, 0x01, 0x00, 0x00, 0x00];
+        // SAFETY: verified retail image hash and exact prologue bytes, before title threads start.
+        match unsafe {
+            larp_loader::detour(base + 0x04E3_41E0, ENTRY2, &[], batch_worksteal2_detour as *const () as usize, &WORKSTEAL2_ORIG)
+        } {
+            Ok(()) => tracing::info!(chunk, "hook: batch work-stealing #2 detour placed at title+0x04e341e0"),
+            Err(e) => tracing::warn!("hook: batch work-stealing #2 detour not placed: {e}"),
+        }
+    }
+    if let Ok(v) = std::env::var("LARP_OPT_PREFETCH_ENTITIES")
+        && let Ok(chunk) = v.trim().parse::<u32>()
+        && (1..=32).contains(&chunk)
+    {
+        PREFETCH_ENT_CHUNK.store(chunk, Ordering::Relaxed);
+        // `push rsi; push rdi; push rbx; sub rsp, 0x20; mov ecx, 1` (12 bytes, no RIP-relative).
+        const ENTRY3: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xB9, 0x01, 0x00, 0x00, 0x00];
+        // SAFETY: verified retail image hash and exact prologue bytes, before title threads start.
+        match unsafe {
+            larp_loader::detour(base + 0x0267_7880, ENTRY3, &[], prefetch_entities_detour as *const () as usize, &PREFETCH_ENT_ORIG)
+        } {
+            Ok(()) => tracing::info!(chunk, "hook: entity 2-stage L1 prefetch detour placed at title+0x02677880"),
+            Err(e) => tracing::warn!("hook: entity 2-stage L1 prefetch detour not placed: {e}"),
         }
     }
     if let Ok(v) = std::env::var("LARP_OPT_RAGE_JOB_CAP") {
@@ -1788,9 +1931,13 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// the lock one thread holds while a block's table is rewritten; first
 /// binds that took the lock, and those of them that found another thread
 /// holding it.
+#[repr(align(64))]
+struct AlignedBlockLock(std::sync::Mutex<()>);
+
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [AlignedBlockLock; 64] = [const { AlignedBlockLock(std::sync::Mutex::new(())) }; 64];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
@@ -1825,7 +1972,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let target_lock = if larp_hle::opt_fast_subrender() {
+        &GLOBAL_TABLE_LOCKS[index & 63].0
+    } else {
+        &GLOBAL_TABLE_LOCK
+    };
+    let held = match target_lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1837,7 +1989,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            target_lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);

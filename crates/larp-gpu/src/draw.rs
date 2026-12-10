@@ -3843,7 +3843,7 @@ impl State {
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
             if !crate::perf_flags::opt_state_dedup() || self.seen_pipelines.insert(pso_raw) {
-                list.used_pipeline(&p.name);
+                list.used_pipeline_arc(&p.name);
                 // The title may release the pipeline before it submits the list.
                 list.keep_pair(&p.pso, &p.root);
             }
@@ -6840,14 +6840,21 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let fast = crate::perf_flags::opt_fast_subrender();
         if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
+            if fast {
+                self.singles.0 = heap_key;
+                self.singles.1.clear();
+            } else {
+                self.singles = (heap_key, Vec::new());
+            }
         }
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
-        let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
-            Some(first) => (first, SINGLES_AT_ONCE),
+        let batch = if fast { 128 } else { SINGLES_AT_ONCE };
+        let (first, n) = match host.dynamic(batch) {
+            Some(first) => (first, batch),
             None => (host.dynamic(1)?, 1),
         };
         self.dynamic.push((heap_key, first, n));
