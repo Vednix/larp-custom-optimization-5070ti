@@ -737,6 +737,43 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Cached byte-offset index of `created-shaders.bin` keyed by canonical path
+/// and file length, turning on-demand container reloads from O(N) full-file
+/// BLAKE3 scans into O(1) seek+read calls while keeping shed RAM savings.
+fn shader_offset_index(path: &Path, file_len: u64) -> Option<HashMap<u64, (u64, u32)>> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    let mut tag = [0u8; SHADERS_TAG.len()];
+    if !read_complete(&mut reader, &mut tag).ok()? || &tag != SHADERS_TAG {
+        return None;
+    }
+    let mut offsets = HashMap::new();
+    let mut pos = SHADERS_TAG.len() as u64;
+    let mut length = [0u8; 4];
+    while pos + 4 <= file_len && read_complete(&mut reader, &mut length).ok()? {
+        let len = u32::from_le_bytes(length);
+        let data_pos = pos + 4;
+        if data_pos + u64::from(len) > file_len {
+            break;
+        }
+        let mut left = len as usize;
+        let mut hash = blake3::Hasher::new();
+        while left > 0 {
+            let bytes = reader.fill_buf().ok()?;
+            let count = left.min(bytes.len());
+            if count == 0 {
+                return Some(offsets);
+            }
+            hash.update(&bytes[..count]);
+            reader.consume(count);
+            left -= count;
+        }
+        offsets.entry(short_hash(hash.finalize())).or_insert((data_pos, len));
+        pos = data_pos + u64::from(len);
+    }
+    Some(offsets)
+}
+
 /// Reloads a shader container's bytes on demand from `created-shaders.bin` by short hash.
 pub(super) fn load_shader_bytes(short_hex: &str) -> Option<Vec<u8>> {
     let target = u64::from_str_radix(short_hex, 16).ok()?;
@@ -745,24 +782,34 @@ pub(super) fn load_shader_bytes(short_hex: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn load_shader_bytes_in(dir: &Path, target: u64) -> Option<Vec<u8>> {
-    let file = File::open(dir.join(SHADERS_FILE)).ok()?;
-    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-    let mut tag = [0u8; SHADERS_TAG.len()];
-    if !read_complete(&mut reader, &mut tag).ok()? || &tag != SHADERS_TAG {
-        return None;
-    }
-    let mut length = [0u8; 4];
-    while read_complete(&mut reader, &mut length).ok()? {
-        let len = u32::from_le_bytes(length) as usize;
-        let mut body = vec![0u8; len];
-        if !read_complete(&mut reader, &mut body).ok()? {
-            return None;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    type OffsetCache = Mutex<HashMap<PathBuf, (u64, HashMap<u64, (u64, u32)>)>>;
+    static OFFSETS: OnceLock<OffsetCache> = OnceLock::new();
+
+    let path = dir.join(SHADERS_FILE);
+    let mut file = File::open(&path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    let cache = OFFSETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let loc = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&path).filter(|(len, _)| *len == file_len).and_then(|(_, map)| map.get(&target).copied())
+    };
+    let (offset, len) = match loc {
+        Some(found) => found,
+        None => {
+            let rebuilt = shader_offset_index(&path, file_len)?;
+            let found = rebuilt.get(&target).copied();
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path, (file_len, rebuilt));
+            found?
         }
-        if short_hash(blake3::hash(&body)) == target {
-            return Some(body);
-        }
-    }
-    None
+    };
+
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut body = vec![0u8; len as usize];
+    file.read_exact(&mut body).ok()?;
+    Some(body)
 }
 
 /// The stored containers: empty without a file; an error other than a
