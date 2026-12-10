@@ -8125,6 +8125,7 @@ fn emit_topology(list: &HostList, topology: u32) {
     };
 }
 
+#[allow(dead_code)]
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
@@ -8600,27 +8601,6 @@ mod hud_scissors_reuse_tests {
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
     }
-}
-
-#[inline]
-fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
-                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
-                && x.Width.to_bits() == y.Width.to_bits()
-                && x.Height.to_bits() == y.Height.to_bits()
-                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
-                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
-        })
-}
-
-#[inline]
-fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom
-        })
 }
 
 #[inline]

@@ -76,7 +76,7 @@ pub struct GroupAffinity {
 const CONSOLE_PROCESSORS: usize = 14;
 
 /// Why the host has no core for each console processor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum NoCores {
     /// The host would not describe its cores.
     NotTold,
@@ -234,6 +234,7 @@ fn better() -> Option<u64> {
 enum Mode {
     Fast,
     Title,
+    Smt,
     Free,
 }
 
@@ -249,11 +250,12 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// `LARP_CORES` (`fast`, `title`, `smt` or `free`), as [`larp_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "smt", "free"]) {
         Some("title") => Mode::Title,
+        Some("smt") => Mode::Smt,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
@@ -465,16 +467,77 @@ enum Placed {
     AsItIs,
 }
 
-fn placed(mask: u64) -> Placed {
+/// SMT-aware console mapping for hosts with 7..13 physical cores of their
+/// fastest kind (e.g. 8C/16T Zen 3, matching the console's 7C/14T title
+/// budget while leaving the 8th core for host/driver/layer background work):
+/// console processors `0..7` map to the first hardware thread of cores `0..6`,
+/// and `7..14` map to the second hardware thread of cores `0..6` (so the five
+/// recording threads `8..12` spread across 5 distinct physical cores instead
+/// of colliding on 2.5 cores).
+fn smt_map_from_core_masks(core_masks: &[u64]) -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    const HALF: usize = CONSOLE_PROCESSORS / 2;
+    if core_masks.len() >= CONSOLE_PROCESSORS {
+        return Ok(std::array::from_fn(|k| core_masks[k]));
+    }
+    if core_masks.len() < HALF {
+        return Err(NoCores::Few(core_masks.len()));
+    }
+    let mut map = [0u64; CONSOLE_PROCESSORS];
+    for k in 0..HALF {
+        let core = core_masks[k];
+        let primary = core & core.wrapping_neg();
+        let secondary = core ^ primary;
+        map[k] = primary;
+        map[HALF + k] = if secondary != 0 { secondary } else { primary };
+    }
+    Ok(map)
+}
+
+fn host_smt_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    let found = classed_cores()?;
+    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
+    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    smt_map_from_core_masks(&masks)
+}
+
+fn smt_cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
+    CORES.get_or_init(|| {
+        let cores = host_smt_cores();
+        match &cores {
+            Ok(cores) => tracing::info!(
+                "thread placement: LARP_CORES=smt; console processors 0 to {} map to host processors {}",
+                CONSOLE_PROCESSORS - 1,
+                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
+            ),
+            Err(why) => tracing::info!(
+                "thread placement: LARP_CORES=smt unavailable ({}); the title's placement is not passed on",
+                match why {
+                    NoCores::NotTold => "it would not describe its cores".to_owned(),
+                    NoCores::Groups => "its processors are in more than one group".to_owned(),
+                    NoCores::Few(cores) => format!("it has only {cores} cores of its fastest kind"),
+                }
+            ),
+        }
+        cores
+    })
+}
+
+fn placed_with(mask: u64, table: &Result<[u64; CONSOLE_PROCESSORS], NoCores>) -> Placed {
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
     }
-    match cores() {
+    match table {
         Ok(cores) => Placed::Host(
             (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
         ),
         Err(_) => Placed::Dropped,
     }
+}
+
+fn placed(mask: u64) -> Placed {
+    placed_with(mask, cores())
 }
 
 /// Says each mask of console processors the title places threads with once,
@@ -510,7 +573,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Smt => placed_with(asked.mask as u64, smt_cores()),
+        Mode::Fast | Mode::Free => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -557,9 +624,25 @@ mod tests {
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
         assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("smt"), Mode::Smt);
+        assert_eq!(mode("SMT"), Mode::Smt);
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
         assert_eq!(mode(" Title\r"), Mode::Title);
+    }
+
+    #[test]
+    fn smt_map_spreads_recording_threads_across_five_distinct_cores_on_8c16t() {
+        let cores_8c16t: Vec<u64> = (0..8).map(|c| 0b11u64 << (c * 2)).collect();
+        let map = super::smt_map_from_core_masks(&cores_8c16t).expect("8C/16T supported");
+        assert_eq!(map[0], 1 << 0);
+        assert_eq!(map[6], 1 << 12);
+        assert_eq!(map[7], 1 << 1);
+        assert_eq!(map[8], 1 << 3);
+        assert_eq!(map[12], 1 << 11);
+        // Recording mask bits 8..=12 map to LPs 3,5,7,9,11 (5 distinct physical cores 1..=5).
+        let rec_mask: u64 = (8..=12).fold(0, |acc, k| acc | map[k]);
+        assert_eq!(rec_mask, (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11));
     }
 
     #[test]

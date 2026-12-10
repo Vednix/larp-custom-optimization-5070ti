@@ -1655,7 +1655,7 @@ mod queue_tests {
             name: std::ptr::null(),
         };
         let mut out = [0u8; 16];
-        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(read_from(&request, &mut out), Ok(16));
         assert_eq!(out[..], bytes[40..56]);
         let mut past = [0u8; 32];
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
@@ -1682,7 +1682,7 @@ mod queue_tests {
                 name: std::ptr::null(),
             };
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(read_from(&request, &mut out), Ok(16));
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.
@@ -1729,7 +1729,7 @@ mod queue_tests {
         };
         for _ in 0..2 {
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(read_from(&request(48), &mut out), Ok(16));
             assert_eq!(out[..], bytes[48..64]);
             assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
         }
@@ -2274,7 +2274,7 @@ mod queue_tests {
         let large_bytes = vec![0xAAu8; 4096];
         std::fs::write(&temp_path, &large_bytes).expect("write temp file");
         let file = std::fs::File::open(&temp_path).expect("open temp file");
-        let file_obj = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id: None })
+        let file_obj = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, None, None))
             .cast::<Instance<File>>();
 
         // 1. Plain file read: grows SOURCE_SCRATCH, then reuses without exposing trailing bytes.
