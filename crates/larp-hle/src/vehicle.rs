@@ -372,6 +372,43 @@ pub fn playing() -> bool {
     base != 0 && in_play(base)
 }
 
+/// Returns the local player's global world coordinates `(x, y, z)` decoded from
+/// RAGE9's 16-byte sector+local transform at `[LOCAL_PLAYER + 0x70]`
+/// (`0x144dc3790`: `world.xy = i16_sector.xy * 32.0 + local.xy`, `world.z = local.z`),
+/// if build 1.0.2.1 is loaded and the player entity pointer is valid.
+pub fn local_player_pos() -> Option<[f32; 3]> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `BASE` is validated for build 1.0.2.1; `LOCAL_PLAYER` points to `CPed`
+    // whose embedded `fwEntity` 16-byte sector-packed position lies at `+0x70`.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let raw = ((player + 0x70) as *const [u8; 16]).read_unaligned();
+        let lx = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let ly = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let lz = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let sec_x = i16::from_le_bytes([raw[12], raw[13]]);
+        let sec_y = i16::from_le_bytes([raw[14], raw[15]]);
+        let x = f32::from(sec_x) * 32.0 + lx;
+        let y = f32::from(sec_y) * 32.0 + ly;
+        let z = lz;
+        if x.is_finite()
+            && y.is_finite()
+            && z.is_finite()
+            && (x != 0.0 || y != 0.0 || z != 0.0)
+        {
+            Some([x, y, z])
+        } else {
+            None
+        }
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {

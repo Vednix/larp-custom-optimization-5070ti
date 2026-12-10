@@ -148,6 +148,15 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     if frame == 0 {
         return;
     }
+    // Publish live world coordinates `(x, y, z)` for gameplay logs & captures:
+    // prefer `LOCAL_PLAYER` ped coords (`+0x70`), falling back to `camFrame` (`+0x30`).
+    if let Some([x, y, z]) = vehicle::local_player_pos() {
+        larp_gpu::set_world_pos(x, y, z);
+    } else {
+        // SAFETY: `frame + 0x30` is `camFrame`'s 4x4 matrix translation vector `(x, y, z)`.
+        let cam = unsafe { ((frame + 0x30) as *const [f32; 3]).read_unaligned() };
+        larp_gpu::set_world_pos(cam[0], cam[1], cam[2]);
+    }
     let at = (frame + FRAME_FOV) as *mut f32;
     // SAFETY: the call's second argument, the title's local copy of the camera frame.
     let fov = unsafe { at.read_unaligned() };

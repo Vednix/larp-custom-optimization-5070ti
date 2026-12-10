@@ -211,3 +211,31 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+static WORLD_POS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+static WORLD_POS_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates the latest known player/camera world coordinates `(x, y, z)` for
+/// gameplay telemetry logs and `LARP_CAPTURE` metadata (zero-lock, ~1 ns/frame).
+#[inline]
+pub fn set_world_pos(x: f32, y: f32, z: f32) {
+    if x.is_finite() && y.is_finite() && z.is_finite() && (x != 0.0 || y != 0.0 || z != 0.0) {
+        WORLD_POS[0].store(x.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        WORLD_POS[1].store(y.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        WORLD_POS[2].store(z.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        WORLD_POS_VALID.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Returns the latest known player/camera world coordinates `(x, y, z)`, if available.
+#[inline]
+pub fn world_pos() -> Option<[f32; 3]> {
+    if !WORLD_POS_VALID.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        f32::from_bits(WORLD_POS[0].load(std::sync::atomic::Ordering::Relaxed)),
+        f32::from_bits(WORLD_POS[1].load(std::sync::atomic::Ordering::Relaxed)),
+        f32::from_bits(WORLD_POS[2].load(std::sync::atomic::Ordering::Relaxed)),
+    ])
+}

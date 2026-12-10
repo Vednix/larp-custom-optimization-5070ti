@@ -72,6 +72,7 @@ struct KeptStripe(Mutex<()>);
 /// cache-line-aligned stripe locks (`32 KiB`).
 struct KeptSlots<T> {
     slots: Box<[std::cell::UnsafeCell<Option<T>>]>,
+    raw_ptrs: Option<Box<[std::sync::atomic::AtomicUsize]>>,
     stripes: Box<[KeptStripe; KEPT_STRIPES]>,
 }
 
@@ -101,7 +102,7 @@ impl<T> KeptSlots<T> {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
-        Self { slots, stripes }
+        Self { slots, raw_ptrs: None, stripes }
     }
 
     #[inline]
@@ -123,15 +124,45 @@ impl<T> KeptSlots<T> {
     }
 
     fn is_some(&self, index: usize) -> bool {
+        if crate::perf_flags::opt_tls_pieces_kept()
+            && let Some(ptrs) = &self.raw_ptrs
+        {
+            return ptrs
+                .get(index)
+                .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) != 0);
+        }
         self.with_slot(index, |slot| slot.is_some()).unwrap_or(false)
     }
 
+    #[cfg(test)]
     fn replace(&self, index: usize, value: Option<T>) -> Option<T> {
-        self.with_slot(index, |slot| std::mem::replace(slot, value)).flatten()
+        self.with_slot(index, |slot| {
+            if let Some(ptrs) = &self.raw_ptrs
+                && let Some(p) = ptrs.get(index)
+            {
+                p.store(0, std::sync::atomic::Ordering::Release);
+            }
+            std::mem::replace(slot, value)
+        })
+        .flatten()
     }
 
     fn take(&self, index: usize) -> Option<T> {
-        self.with_slot(index, Option::take).flatten()
+        if crate::perf_flags::opt_tls_pieces_kept()
+            && let Some(ptrs) = &self.raw_ptrs
+            && ptrs.get(index).is_none_or(|p| p.load(std::sync::atomic::Ordering::Acquire) == 0)
+        {
+            return None;
+        }
+        self.with_slot(index, |slot| {
+            if let Some(ptrs) = &self.raw_ptrs
+                && let Some(p) = ptrs.get(index)
+            {
+                p.store(0, std::sync::atomic::Ordering::Release);
+            }
+            slot.take()
+        })
+        .flatten()
     }
 }
 
@@ -143,8 +174,50 @@ impl<T: Clone> KeptSlots<T> {
 }
 
 impl KeptSlots<ID3D12Resource> {
+    fn new_resources(len: usize) -> Self {
+        let mut base = Self::new(len);
+        base.raw_ptrs = Some(
+            (0..len)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        base
+    }
+
+    fn replace_resource(&self, index: usize, value: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        let new_raw = value.as_ref().map_or(0, |r| r.as_raw() as usize);
+        if crate::perf_flags::opt_tls_pieces_kept()
+            && new_raw == 0
+            && let Some(ptrs) = &self.raw_ptrs
+            && ptrs.get(index).is_none_or(|p| p.load(std::sync::atomic::Ordering::Acquire) == 0)
+        {
+            return None;
+        }
+        self.with_slot(index, |slot| {
+            let old = std::mem::replace(slot, value);
+            if let Some(ptrs) = &self.raw_ptrs
+                && let Some(p) = ptrs.get(index)
+            {
+                p.store(new_raw, std::sync::atomic::Ordering::Release);
+            }
+            old
+        })
+        .flatten()
+    }
+
     fn raw_matches(&self, index: usize, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        let want = texture.as_raw() as usize;
+        if crate::perf_flags::opt_tls_pieces_kept()
+            && want != 0
+            && let Some(ptrs) = &self.raw_ptrs
+        {
+            return ptrs
+                .get(index)
+                .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == want);
+        }
         self.with_slot(index, |slot| {
             slot.as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         })
@@ -153,11 +226,32 @@ impl KeptSlots<ID3D12Resource> {
 
     fn replace_if_different_raw(&self, index: usize, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
         use windows::core::Interface;
+        let want = resource.as_raw() as usize;
+        if crate::perf_flags::opt_tls_pieces_kept()
+            && want != 0
+            && let Some(ptrs) = &self.raw_ptrs
+            && ptrs
+                .get(index)
+                .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == want)
+        {
+            return None;
+        }
         self.with_slot(index, |slot| {
             if slot.as_ref().is_some_and(|kept| kept.as_raw() == resource.as_raw()) {
+                if let Some(ptrs) = &self.raw_ptrs
+                    && let Some(p) = ptrs.get(index)
+                {
+                    p.store(want, std::sync::atomic::Ordering::Release);
+                }
                 None
             } else {
-                slot.replace(resource.clone())
+                let old = slot.replace(resource.clone());
+                if let Some(ptrs) = &self.raw_ptrs
+                    && let Some(p) = ptrs.get(index)
+                {
+                    p.store(want, std::sync::atomic::Ordering::Release);
+                }
+                old
             }
         })
         .flatten()
@@ -656,7 +750,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: KeptSlots::new(slots_end as usize),
+            kept: KeptSlots::new_resources(slots_end as usize),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1663,7 +1757,7 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(old) = self.kept.replace(index as usize, resource) {
+        if let Some(old) = self.kept.replace_resource(index as usize, resource) {
             // A running submission may still read the old resource through
             // this slot.
             crate::host::retire(old);
@@ -5572,7 +5666,7 @@ mod tests {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: KeptSlots::new(slots_end as usize),
+            kept: KeptSlots::new_resources(slots_end as usize),
             next: Mutex::new((0, vec![true, false, false, false])),
             free: std::sync::atomic::AtomicU32::new(dynamic - 1),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),

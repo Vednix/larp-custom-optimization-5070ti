@@ -12,18 +12,23 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import locale
 import msvcrt
 import os
 import queue
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.request
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -208,6 +213,14 @@ DEFAULT_EN: dict[str, str] = {
     "ds_pad_lbl": "Touchpad:",
     "chk_high_prio": "High CPU Priority (gameplay only)",
     "chk_no_reverb": "CPU Reverb Bypass (LARP_DSP_REVERB=0)",
+    "mod_menu_lbl": "Mod Menu:",
+    "mod_menu_off": "Off",
+    "mod_menu_vise": "VISE (F4 / Insert)",
+    "mod_menu_vicehook": "ViceHook + ViceMenu (F4)",
+    "btn_update_mods": "Update Mods (GitHub)",
+    "footer_updating_mods": "Downloading latest stable VISE & ViceHook from GitHub...",
+    "mods_updated_title": "Mod Menus Updated",
+    "mods_missing_prompt": "{mod} is not installed yet. Download the latest official stable release from GitHub now?",
     "btn_sx": "Play — Xbox Series X",
     "btn_ss": "Play — Xbox Series S",
     "btn_console": "Console / Log",
@@ -739,6 +752,132 @@ def read_json_safe(path: Path) -> tuple[dict | None, float | None]:
         return None, None
 
 
+def _gh_fetch_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "LARP-Launcher/1.3"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _gh_download(url: str, dst: Path) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "LARP-Launcher/1.3"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read()
+    dst.write_bytes(data)
+    return data
+
+
+def _verify_sha256(data: bytes, sums_text: str, filename: str) -> bool:
+    actual = hashlib.sha256(data).hexdigest().lower()
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and filename.lower() in parts[-1].lower():
+            if parts[0].lower() != actual:
+                raise RuntimeError(f"SHA256 mismatch for {filename}: expected {parts[0]}, got {actual}")
+            return True
+    # Single-hash .sha256 file (just the hex digest on line 1)
+    first = sums_text.strip().split()
+    if first and len(first[0]) == 64:
+        if first[0].lower() != actual:
+            raise RuntimeError(f"SHA256 mismatch for {filename}: expected {first[0]}, got {actual}")
+        return True
+    return False
+
+
+def download_latest_mod_menus(root: Path, active_mode: str = "off") -> str:
+    """Download and SHA256-verify the latest official stable VISE & ViceHook releases from GitHub."""
+    bin_dir = root / "bin"
+    mods_dir = root / "mods"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    preserved_vise = {"vise-menu-settings.json", "vise-saved-locations.json"}
+    results: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="larp_mods_") as tmp_s:
+        tmp = Path(tmp_s)
+
+        # 1) VISE (https://github.com/letilav0/VISE)
+        vise_rel = _gh_fetch_json("https://api.github.com/repos/letilav0/VISE/releases/latest")
+        vise_tag = vise_rel.get("tag_name", "unknown")
+        vise_assets = {a["name"]: a["browser_download_url"] for a in vise_rel.get("assets", [])}
+        vise_zip_name = next((n for n in vise_assets if "Runner-Bundle" in n and n.lower().endswith(".zip")), None)
+        if not vise_zip_name:
+            raise RuntimeError(f"VISE {vise_tag}: Windows Runner-Bundle .zip asset not found.")
+        vise_zip = tmp / vise_zip_name
+        vise_bytes = _gh_download(vise_assets[vise_zip_name], vise_zip)
+        vise_sha_ok = False
+        sums_name = next((n for n in vise_assets if "SHA256" in n.upper()), None)
+        if sums_name:
+            sums_txt = _gh_download(vise_assets[sums_name], tmp / sums_name).decode("utf-8", errors="replace")
+            vise_sha_ok = _verify_sha256(vise_bytes, sums_txt, vise_zip_name)
+        vise_ext = tmp / "vise_ext"
+        with zipfile.ZipFile(vise_zip) as zf:
+            zf.extractall(vise_ext)
+        # Find root containing vise_core.dll
+        vise_src = next((p.parent for p in vise_ext.rglob("vise_core.dll")), None)
+        if not vise_src:
+            raise RuntimeError(f"VISE {vise_tag}: vise_core.dll not found inside release archive.")
+        for fname in ("vise_core.dll", "vise.ini"):
+            src_f = vise_src / fname
+            if src_f.is_file():
+                if fname == "vise.ini" and (bin_dir / fname).is_file():
+                    continue
+                shutil.copy2(src_f, bin_dir / fname)
+        xinput_src = vise_src / "xinput1_4.dll"
+        if xinput_src.is_file():
+            active_xi = bin_dir / "xinput1_4.dll"
+            parked_xi = bin_dir / "xinput1_4.dll.disabled"
+            if active_mode == "vise":
+                shutil.copy2(xinput_src, active_xi)
+                parked_xi.unlink(missing_ok=True)
+            else:
+                shutil.copy2(xinput_src, parked_xi)
+                active_xi.unlink(missing_ok=True)
+        for sub in ("profiles", "plugins", "scripts"):
+            sdir = vise_src / sub
+            if not sdir.is_dir():
+                continue
+            for item in sdir.rglob("*"):
+                rel_p = item.relative_to(sdir)
+                dst_p = bin_dir / sub / rel_p
+                if item.is_dir():
+                    dst_p.mkdir(parents=True, exist_ok=True)
+                else:
+                    if sub == "plugins" and item.name.lower() in preserved_vise and dst_p.is_file():
+                        continue
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dst_p)
+        results.append(f"VISE {vise_tag} ({'SHA256 OK' if vise_sha_ok else 'installed'}) -> bin\\")
+
+        # 2) ViceHook + ViceMenu (https://github.com/0x000NULL/vicehook)
+        vh_rel = _gh_fetch_json("https://api.github.com/repos/0x000NULL/vicehook/releases/latest")
+        vh_tag = vh_rel.get("tag_name", "unknown")
+        vh_assets = {a["name"]: a["browser_download_url"] for a in vh_rel.get("assets", [])}
+        vh_zip_name = next((n for n in vh_assets if n.lower().endswith(".zip") and "vicehook" in n.lower()), None)
+        if not vh_zip_name:
+            raise RuntimeError(f"ViceHook {vh_tag}: release .zip asset not found.")
+        vh_zip = tmp / vh_zip_name
+        vh_bytes = _gh_download(vh_assets[vh_zip_name], vh_zip)
+        vh_sha_ok = False
+        vh_sum_name = next((n for n in vh_assets if n.lower().endswith(".sha256") or "sha256" in n.lower()), None)
+        if vh_sum_name:
+            vh_sum_txt = _gh_download(vh_assets[vh_sum_name], tmp / vh_sum_name).decode("utf-8", errors="replace")
+            vh_sha_ok = _verify_sha256(vh_bytes, vh_sum_txt, vh_zip_name)
+        vh_ext = tmp / "vh_ext"
+        with zipfile.ZipFile(vh_zip) as zf:
+            zf.extractall(vh_ext)
+        copied_vh = 0
+        for want in ("ViceHook.dll", "ViceMenu.asi"):
+            found = next((p for p in vh_ext.rglob(want)), None)
+            if found:
+                shutil.copy2(found, mods_dir / want)
+                copied_vh += 1
+        if copied_vh == 0:
+            raise RuntimeError(f"ViceHook {vh_tag}: ViceHook.dll / ViceMenu.asi not found inside archive.")
+        results.append(f"ViceHook {vh_tag} ({'SHA256 OK' if vh_sha_ok else 'installed'}) -> mods\\")
+
+    return "\n".join(results)
+
+
 # ---------------------------------------------------------------------------
 # UI Helpers: HoverTooltip & Integrated Live Console Window
 # ---------------------------------------------------------------------------
@@ -1244,7 +1383,19 @@ class LauncherApp:
             bg="#1b2029", fg="#e6edf3", selectcolor="#232a36",
             activebackground="#1b2029", activeforeground="#e6edf3", font=("Segoe UI", 9),
         )
-        self.chk_no_reverb.pack(side="left")
+        self.chk_no_reverb.pack(side="left", padx=(0, 12))
+        self.lbl_mod_menu = tk.Label(opt_row, bg="#1b2029", fg="#e6edf3", font=("Segoe UI", 9))
+        self.lbl_mod_menu.pack(side="left", padx=(0, 4))
+        saved_mod = self.prefs.get("mod_menu")
+        if saved_mod not in ("off", "vise", "vicehook"):
+            saved_mod = "vicehook" if self.prefs.get("vicehook", "0") == "1" else "off"
+        self._cur_mod_code = saved_mod
+        self.mod_menu_var = tk.StringVar()
+        self.mod_menu_combo = ttk.Combobox(opt_row, textvariable=self.mod_menu_var, style="Dark.TCombobox", width=22, state="readonly")
+        self.mod_menu_combo.pack(side="left", padx=(0, 8))
+        self.mod_menu_combo.bind("<<ComboboxSelected>>", self._on_mod_menu_selected)
+        self.btn_update_mods = self.make_btn(opt_row, "#2b3240", self.update_mod_menus_async)
+        self.btn_update_mods.pack(side="left")
 
         pl_row = tk.Frame(self.f_play, bg="#1b2029")
         pl_row.grid(row=5, column=0, columnspan=4, sticky="ew")
@@ -1400,6 +1551,9 @@ class LauncherApp:
         self.lbl_ds_pad.config(text=self.t("ds_pad_lbl"))
         self.chk_high_prio.config(text=self.t("chk_high_prio"))
         self.chk_no_reverb.config(text=self.t("chk_no_reverb"))
+        self.lbl_mod_menu.config(text=self.t("mod_menu_lbl"))
+        self.btn_update_mods.config(text=self.t("btn_update_mods"))
+        self._sync_mod_menu_combo()
         self.btn_sx.config(text=self.t("btn_sx"))
         self.btn_ss.config(text=self.t("btn_ss"))
         self.btn_console.config(text=self.t("btn_console"))
@@ -1812,15 +1966,62 @@ class LauncherApp:
         if p:
             subprocess.Popen(["cmd", "/c", "start", "", str(p)], cwd=p.parent)
 
+    def _mod_menu_labels(self) -> list[tuple[str, str]]:
+        return [
+            ("off", self.t("mod_menu_off")),
+            ("vise", self.t("mod_menu_vise")),
+            ("vicehook", self.t("mod_menu_vicehook")),
+        ]
+
+    def _sync_mod_menu_combo(self) -> None:
+        pairs = self._mod_menu_labels()
+        self.mod_menu_combo["values"] = [lbl for _, lbl in pairs]
+        for code, lbl in pairs:
+            if code == self._cur_mod_code:
+                self.mod_menu_var.set(lbl)
+                return
+        self._cur_mod_code = "off"
+        self.mod_menu_var.set(pairs[0][1])
+
+    def _on_mod_menu_selected(self, _event: object = None) -> None:
+        chosen = self.mod_menu_var.get()
+        for code, lbl in self._mod_menu_labels():
+            if lbl == chosen:
+                self._cur_mod_code = code
+                break
+        self._save_play_toggles()
+
     def _save_play_toggles(self) -> None:
         self.prefs["high_priority"] = "1" if self.high_prio_var.get() else "0"
         self.prefs["no_reverb"] = "1" if self.no_reverb_var.get() else "0"
+        self.prefs["mod_menu"] = self._cur_mod_code
+        self.prefs["vicehook"] = "1" if self._cur_mod_code == "vicehook" else "0"
         self.prefs["controls"] = self.ctrl_var.get()
         self.prefs["prompts"] = self.prompts_var.get()
         self.prefs["ds_triggers"] = self.ds_trig_var.get()
         self.prefs["ds_haptics"] = self.ds_hap_var.get()
         self.prefs["ds_touchpad"] = self.ds_pad_var.get()
         save_prefs(self.prefs)
+
+    def update_mod_menus_async(self) -> None:
+        if not self._debounce("update_mods", 3.0):
+            return
+        info, mtime = read_json_safe(PROGRESS_JSON)
+        comp, game = compiler_or_game_running_fast(info, mtime)
+        if comp or game:
+            messagebox.showwarning(self.t("title").format(root=ROOT.name), self.t("busy_warn"))
+            return
+        self.set_footer(self.t("footer_updating_mods"), "#58a6ff")
+        active_mode = self._cur_mod_code
+
+        def worker() -> None:
+            try:
+                summary = download_latest_mod_menus(ROOT, active_mode)
+                self._ui_queue.put(("msg", self.t("mods_updated_title"), summary, False))
+            except Exception as exc:
+                self._ui_queue.put(("msg", self.t("mods_updated_title"), str(exc), True))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def launch_game(self, series_s: bool) -> None:
         if not self._debounce("launch_game", 3.0):
@@ -1841,6 +2042,15 @@ class LauncherApp:
             else:
                 return
 
+        if self._cur_mod_code == "vise" and not (ROOT / "bin" / "vise_core.dll").is_file():
+            if messagebox.askyesno(self.t("title").format(root=ROOT.name), self.t("mods_missing_prompt").format(mod="VISE")):
+                self.update_mod_menus_async()
+            return
+        if self._cur_mod_code == "vicehook" and not (ROOT / "mods" / "ViceHook.dll").is_file():
+            if messagebox.askyesno(self.t("title").format(root=ROOT.name), self.t("mods_missing_prompt").format(mod="ViceHook")):
+                self.update_mod_menus_async()
+            return
+
         console_label = "Xbox Series S" if series_s else "Xbox Series X"
         self._active_console = console_label
         self._update_session_badge(True)
@@ -1853,6 +2063,7 @@ class LauncherApp:
             if self.no_reverb_var.get():
                 args.append("-NoReverb")
             args.extend([
+                "-ModMenu", self._cur_mod_code,
                 "-Controls", self.ctrl_var.get(),
                 "-Prompts", self.prompts_var.get(),
                 "-DsTriggers", self.ds_trig_var.get(),

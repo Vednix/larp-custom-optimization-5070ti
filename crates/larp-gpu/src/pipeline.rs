@@ -145,6 +145,7 @@ pub(crate) struct Shader {
     entry_name: Option<Box<str>>,
     container: Mutex<Option<Vec<u8>>>,
     persisted: std::sync::atomic::AtomicBool,
+    container_released: std::sync::atomic::AtomicBool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -198,6 +199,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 entry_name: extract_entry_name(bytes).map(Box::from),
                 container: Mutex::new(Some(bytes.to_vec())),
                 persisted: std::sync::atomic::AtomicBool::new(false),
+                container_released: std::sync::atomic::AtomicBool::new(false),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -236,6 +238,7 @@ impl Shader {
             entry_name: None,
             container: Mutex::new(None),
             persisted: std::sync::atomic::AtomicBool::new(false),
+            container_released: std::sync::atomic::AtomicBool::new(true),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         }
@@ -283,11 +286,17 @@ impl Shader {
     }
 
     fn try_release_container(&self) {
+        if crate::perf_flags::opt_fast_shader_stage()
+            && self.container_released.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if !self.persisted.load(std::sync::atomic::Ordering::Acquire) || self.translated.get().is_none() {
             return;
         }
         let taken = self.container_guard().take();
+        self.container_released.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(bytes) = taken {
             KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -296,7 +305,14 @@ impl Shader {
 
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
+    #[inline]
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        if crate::perf_flags::opt_fast_shader_stage()
+            && let Some(done) = self.translated.get()
+            && self.container_released.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return done.as_ref();
+        }
         let out = timed(
             &self.translated,
             || {
@@ -438,7 +454,13 @@ impl Shader {
     /// a program that does not translate, and for one whose code is a
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
+    #[inline]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        if crate::perf_flags::opt_fast_shader_stage()
+            && let Some(done) = self.quad.get()
+        {
+            return done.as_ref();
+        }
         timed(
             &self.quad,
             || {
@@ -565,6 +587,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         entry_name: None,
         container: Mutex::new(None),
         persisted: std::sync::atomic::AtomicBool::new(true),
+        container_released: std::sync::atomic::AtomicBool::new(true),
         translated,
         quad: OnceLock::new(),
     }))

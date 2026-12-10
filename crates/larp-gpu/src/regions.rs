@@ -652,7 +652,7 @@ impl<const INLINE: usize> RangeSet<INLINE> {
 
 /// Inline capacity for [`WC_HEAPS`], [`COHERENT`], [`COMMITTED`],
 /// [`EXEC_READ_FAST`] and [`GRAPHICS_HEAP_FAST`].
-const HEAP_INLINE: usize = 8;
+const HEAP_INLINE: usize = 16;
 
 /// Lock-free seqlock snapshot of up to `INLINE` `[start, end)` ranges,
 /// published under `REGIONS.write()` whenever [`reserved`] mutates the table.
@@ -854,10 +854,12 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's or one labelled GPU coherent, and the call
 /// commits it readable and writable.
-fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
     const MEM_COMMIT: u32 = 0x1000;
     const PAGE_READWRITE: u32 = 4;
-    let heap = (kind, flags, protect) == WC_HEAP || protect & GPU_COHERENT != 0;
+    let heap = (kind, flags, protect) == WC_HEAP
+        || protect & GPU_COHERENT != 0
+        || (!title_placed && flags == GRAPHICS_HEAP && crate::perf_flags::opt_fast_regions());
     if !heap || kind & MEM_COMMIT == 0 || protect & 0xff != PAGE_READWRITE {
         return;
     }
@@ -1299,7 +1301,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
-    committed_heap(base, len, kind, flags, protect);
+    committed_heap(base, len, kind, flags, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
@@ -1335,7 +1337,13 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
 /// reservations.
+#[inline]
 fn count(from: usize, to: usize, event: Count, bytes: Count) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (from, to, event, bytes);
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
@@ -1409,6 +1417,11 @@ pub(crate) fn describe(base: usize) -> String {
 /// A refresh of a host copy was asked about title memory `[from, from + len)`
 /// and took `us`. The time goes to the reservation the range starts in.
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (from, len, us);
+        return;
+    }
     count(from, from + len, Count::Refreshes, Count::Asked);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
@@ -1423,6 +1436,11 @@ pub(crate) fn read(from: usize, to: usize) {
 /// reason (counted beside [`read`]; what no caller gives a reason for shows
 /// as the difference).
 pub(crate) fn why(from: usize, to: usize, why: Why) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (from, to, why);
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::finals::reading(match why {
         Why::First | Why::Written | Why::Unwatched => crate::finals::Reader::Refresh,
@@ -1442,6 +1460,11 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
 /// A refresh that starts at `from` spent `us` asking which pages were
 /// written.
 pub(crate) fn asked(from: usize, us: u64) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (from, us);
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
 }
@@ -1518,6 +1541,11 @@ pub(crate) fn read_any(from: usize, len: usize) {
 /// Title memory `[from, from + len)` was compared with what shaders left in
 /// its host copy after a submission, and `written` bytes of it put back.
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (from, len, written);
+        return;
+    }
     count(from, from + len, Count::Compares, Count::Compared);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
@@ -1546,6 +1574,11 @@ pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
 
 /// A copy done in title memory writes `[to, to + len)`.
 pub(crate) fn into(to: usize, len: usize) {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_fast_regions() {
+        let _ = (to, len);
+        return;
+    }
     if !touches_owned(to, len) {
         return;
     }

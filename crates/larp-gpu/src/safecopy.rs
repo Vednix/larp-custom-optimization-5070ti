@@ -550,7 +550,14 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || {
+                let rc = if crate::perf_flags::opt_fast_regions() {
+                    unsafe { call_read_in_place(dst, src, len) }
+                } else {
+                    unsafe { larp_read_in_place(dst, src, len) }
+                };
+                rc == 0
+            },
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });

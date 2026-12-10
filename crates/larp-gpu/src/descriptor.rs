@@ -740,12 +740,57 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
+    if crate::perf_flags::opt_fast_shape_hash() {
+        return shape_hash_fast(shape);
+    }
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
+    h
+}
+
+/// 4-way parallel `u64` accumulator hash over `Shape`'s 28 `u32` words + bool,
+/// breaking the 28-step serial `imul` chain into 4 independent ALU lanes.
+#[inline]
+fn shape_hash_fast(shape: &Shape) -> u64 {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    #[inline(always)]
+    fn pack2(w: &[u32; 14], i: usize) -> u64 {
+        u64::from(w[i]) | (u64::from(w[i + 1]) << 32)
+    }
+    let a = &shape.1;
+    let b = &shape.2;
+    let mut h0 = (u64::from(shape.0) ^ pack2(a, 0)).wrapping_mul(K0);
+    let mut h1 = pack2(a, 2).wrapping_mul(K1);
+    let mut h2 = pack2(a, 4).wrapping_mul(K2);
+    let mut h3 = pack2(a, 6).wrapping_mul(K3);
+
+    h0 = (h0 ^ pack2(a, 8)).wrapping_mul(K0);
+    h1 = (h1 ^ pack2(a, 10)).wrapping_mul(K1);
+    h2 = (h2 ^ pack2(a, 12)).wrapping_mul(K2);
+    h3 = (h3 ^ pack2(b, 0)).wrapping_mul(K3);
+
+    h0 = (h0 ^ pack2(b, 2)).wrapping_mul(K0);
+    h1 = (h1 ^ pack2(b, 4)).wrapping_mul(K1);
+    h2 = (h2 ^ pack2(b, 6)).wrapping_mul(K2);
+    h3 = (h3 ^ pack2(b, 8)).wrapping_mul(K3);
+
+    h0 = (h0 ^ pack2(b, 10)).wrapping_mul(K0);
+    h1 = (h1 ^ pack2(b, 12)).wrapping_mul(K1);
+
+    let mut h = h0.rotate_left(1) ^ h1.rotate_left(17) ^ h2.rotate_left(33) ^ h3.rotate_left(49);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^= h >> 31;
     h
 }
 
@@ -765,6 +810,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
 const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+const SHAPE_NUMBERS_KEPT_FAST: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -786,7 +832,7 @@ thread_local! {
     /// The numbers of the shapes the thread named last, each at the place
     /// its words hash to: a shape's number never changes, so the title's
     /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(u64, u32, Shape)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -795,10 +841,12 @@ thread_local! {
 fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let fast = crate::perf_flags::opt_fast_shape_hash();
+    let cap = if fast { SHAPE_NUMBERS_KEPT_FAST } else { SHAPE_NUMBERS_KEPT };
+    let h = if fast { shape_hash_fast(&shape) } else { shape_hash(&shape) };
+    let at = (h as usize) & (cap - 1);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
+        Some(Some((kh, n, s))) if *kh == h && *s == shape => Some(*n),
         _ => None,
     });
     if known.is_some() {
@@ -819,10 +867,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+        if kept.len() != cap {
+            kept.resize(cap, None);
         }
-        kept[at] = Some((shape, n));
+        kept[at] = Some((h, n, shape));
     });
     Some(n)
 }

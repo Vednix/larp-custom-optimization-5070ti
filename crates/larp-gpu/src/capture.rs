@@ -258,6 +258,16 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    if let (Some(folder), Some([px, py, pz])) = (folder(), crate::world_pos()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(folder.join("coords.log"))
+        {
+            let _ = writeln!(f, "frame-{n}.png\tpos=({px:.2}, {py:.2}, {pz:.2})");
+        }
+    }
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 

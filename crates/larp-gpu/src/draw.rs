@@ -9,7 +9,7 @@
 //! title sets it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
@@ -1608,12 +1608,54 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
+const DRAW_COUNT_STRIPES: usize = 64;
+
+#[repr(align(64))]
+struct CountStripe(AtomicU64);
+
+static DRAWN_STRIPES: [CountStripe; DRAW_COUNT_STRIPES] =
+    [const { CountStripe(AtomicU64::new(0)) }; DRAW_COUNT_STRIPES];
+static DISPATCHED_STRIPES: [CountStripe; DRAW_COUNT_STRIPES] =
+    [const { CountStripe(AtomicU64::new(0)) }; DRAW_COUNT_STRIPES];
+static NEXT_COUNT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static MY_COUNT_STRIPE: usize =
+        NEXT_COUNT_STRIPE.fetch_add(1, Ordering::Relaxed) & (DRAW_COUNT_STRIPES - 1);
+}
+
+#[inline(always)]
+fn inc_drawn() {
+    if crate::perf_flags::opt_striped_draw_counts() {
+        MY_COUNT_STRIPE.with(|&s| {
+            DRAWN_STRIPES[s].0.fetch_add(1, Ordering::Relaxed);
+        });
+    } else {
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn inc_dispatched() {
+    if crate::perf_flags::opt_striped_draw_counts() {
+        MY_COUNT_STRIPE.with(|&s| {
+            DISPATCHED_STRIPES[s].0.fetch_add(1, Ordering::Relaxed);
+        });
+    } else {
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
+        + DRAWN_STRIPES
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum::<u64>()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2117,6 +2159,10 @@ static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
+        + DISPATCHED_STRIPES
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum::<u64>()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -4780,7 +4826,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        inc_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5599,7 +5645,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    inc_drawn();
                     true
                 }
                 Err(_) => false,
@@ -7017,7 +7063,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7329,7 +7375,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7561,9 +7607,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            inc_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         true
     }

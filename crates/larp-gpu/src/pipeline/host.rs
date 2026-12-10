@@ -398,6 +398,8 @@ const QUADS: i32 = 32;
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Cached pointer to `shader`'s initialized `Translated`, kept alive by `shader`.
+    translated_addr: usize,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -566,7 +568,13 @@ impl Plan {
 }
 
 impl Stage {
+    #[inline]
     pub(crate) fn translated(&self) -> &Translated {
+        if crate::perf_flags::opt_fast_shader_stage() && self.translated_addr != 0 {
+            // SAFETY: `translated_addr` points into `self.shader`'s initialized
+            // `OnceLock<Option<Translated>>`, which lives as long as `self.shader`.
+            return unsafe { &*(self.translated_addr as *const Translated) };
+        }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
@@ -732,6 +740,7 @@ impl HostPipeline {
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                translated_addr: std::ptr::from_ref(translated) as usize,
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),

@@ -153,6 +153,7 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    SHADOWS_GEN.fetch_add(1, Ordering::Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -321,6 +322,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// Monotonic generation bumped whenever [`SHADOWS`] is mutated.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread generation-checked `Rc<Arc<Shadow>>` snapshot of [`SHADOWS`]
+    /// so `shadow::found` returns `Found::Kept` with zero `RwLock` or `Arc` atomics.
+    static TLS_SHADOWS: std::cell::RefCell<(u64, Vec<Option<std::rc::Rc<Arc<Shadow>>>>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -374,6 +384,8 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_GEN.fetch_add(1, Ordering::Release);
+                        drop(shadows);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -453,6 +465,8 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, Ordering::Release);
+            drop(shadows);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -926,6 +940,39 @@ pub(crate) fn released(system: usize, len: usize) {
         s.release(address);
         add(RELEASED, 1);
     }
+}
+
+/// Lock-free + zero-`Arc`-atomic path for [`crate::shadow::found`]: returns
+/// `Found::Kept(Rc<Arc<Shadow>>)` from the thread-local [`SHADOWS`] snapshot.
+#[track_caller]
+pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::opt_tls_pieces_kept() {
+        if !holds(address, 1) {
+            return None;
+        }
+        let slot = slot_of(address) as usize;
+        let cur_gen = SHADOWS_GEN.load(Ordering::Acquire);
+        let hit = TLS_SHADOWS.with_borrow(|(g, vec)| {
+            if *g == cur_gen {
+                Some(vec.get(slot).and_then(|o| o.as_ref().cloned()))
+            } else {
+                None
+            }
+        });
+        if let Some(res) = hit {
+            return res.map(crate::shadow::Found::Kept);
+        }
+        return TLS_SHADOWS.with_borrow_mut(|(g, vec)| {
+            let guard = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+            let snapped_gen = SHADOWS_GEN.load(Ordering::Acquire);
+            vec.clear();
+            vec.extend(guard.iter().map(|opt| opt.as_ref().cloned().map(std::rc::Rc::new)));
+            *g = snapped_gen;
+            vec.get(slot).and_then(|o| o.as_ref().cloned()).map(crate::shadow::Found::Kept)
+        });
+    }
+    answer(address).map(crate::shadow::Found::Shared)
 }
 
 /// The host copy object of the buffer that holds `address`, a piece's

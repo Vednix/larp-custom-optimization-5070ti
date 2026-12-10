@@ -122,6 +122,61 @@ pub fn opt_nt_safecopy() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_fast_shader_stage() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_SHADER_STAGE",
+        "zero-lock Shader::translated/try_release_container + direct Stage::translated pointer",
+    )
+}
+
+/// Defaults to OFF (`false`) unless `LARP_OPT_FAST_SHAPE_HASH=1` / `on`
+/// because a 4096-slot inline-`Shape` TLS array (`557 KiB`) exceeds Zen 3's
+/// `512 KiB` per-core L2 cache (+2.4 ms `non-prep` in 1-by-1 A/B).
+#[inline]
+pub(crate) fn opt_fast_shape_hash() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_FAST_SHAPE_HASH")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_owned()))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: 4-way ILP shape_hash + 4096-slot TLS SHAPE_NUMBERS (LARP_OPT_FAST_SHAPE_HASH)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn opt_fast_regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_REGIONS",
+        "committed GRAPHICS_HEAP in-place safecopy + skip dead non-diagnostics region counters",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_tls_pieces_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_TLS_PIECES_KEPT",
+        "lock-free TLS piece shadow cache + atomic raw-ptr precheck on KeptSlots",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_striped_draw_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_STRIPED_DRAW_COUNTS",
+        "cache-line-striped per-thread DRAWN and DISPATCHED counters",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
