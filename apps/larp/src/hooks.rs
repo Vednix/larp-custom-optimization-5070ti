@@ -1206,6 +1206,7 @@ static TICK_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TICK_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROFILE_BASE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SKIP_PHASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static HALF_PHASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// Per-phase staggered cadence: `(period << 8) | offset` (0 = every frame).
@@ -1257,11 +1258,24 @@ fn phase_bit(mask: &[std::sync::atomic::AtomicU64; 4], id: u32) -> bool {
     id < 256 && (mask[id / 64].load(Ordering::Relaxed) & (1u64 << (id % 64))) != 0
 }
 
+fn reset_phase_profile(frame: u64) {
+    PROFILE_BASE_FRAME.store(frame, Ordering::Relaxed);
+    TICK_SUM_US.store(0, Ordering::Relaxed);
+    TICK_CALLS.store(0, Ordering::Relaxed);
+    TICK_MAX_US.store(0, Ordering::Relaxed);
+    for id in 0..256usize {
+        PHASE_SUM_US[id].store(0, Ordering::Relaxed);
+        PHASE_CALLS[id].store(0, Ordering::Relaxed);
+        PHASE_MAX_US[id].store(0, Ordering::Relaxed);
+    }
+}
+
 fn flush_phase_profile(frame: u64) {
     use std::fmt::Write as _;
     let Some(path) = PHASE_PROFILE_PATH.get() else {
         return;
     };
+    let span_frames = frame.saturating_sub(PROFILE_BASE_FRAME.load(Ordering::Relaxed)).max(1);
     let ticks = TICK_CALLS.load(Ordering::Relaxed).max(1);
     let tick_avg_ms = TICK_SUM_US.load(Ordering::Relaxed) as f64 / (ticks as f64 * 1000.0);
     let tick_max_ms = TICK_MAX_US.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -1274,7 +1288,7 @@ fn flush_phase_profile(frame: u64) {
         }
         let sum_us = PHASE_SUM_US[id].load(Ordering::Relaxed);
         let max_us = PHASE_MAX_US[id].load(Ordering::Relaxed);
-        let ms_per_frame = sum_us as f64 / (frame.max(1) as f64 * 1000.0);
+        let ms_per_frame = sum_us as f64 / (span_frames as f64 * 1000.0);
         let label = names.and_then(|v| v.get(id)).map_or("?", |x| x.0);
         rows.push((id as u32, ms_per_frame, calls, max_us as f64 / 1000.0, label));
     }
@@ -1283,7 +1297,7 @@ fn flush_phase_profile(frame: u64) {
     let mut out = String::with_capacity(8192);
     let _ = writeln!(
         out,
-        "=== LARP RENDER PHASE + INGAME_TICK PROFILE ===\nframes={frame} ticks={ticks}\ningame_tick: avg={tick_avg_ms:.2} ms/frame (max={tick_max_ms:.2} ms)\ntotal_all_phases_cpu_sum (parallel across workers): {total_phase_ms:.2} ms/frame\n\n{:>4}  {:>9}  {:>7}  {:>9}  {}",
+        "=== LARP RENDER PHASE + INGAME_TICK PROFILE ===\nframes={span_frames} (total={frame}) ticks={ticks}\ningame_tick: avg={tick_avg_ms:.2} ms/frame (max={tick_max_ms:.2} ms)\ntotal_all_phases_cpu_sum (parallel across workers): {total_phase_ms:.2} ms/frame\n\n{:>4}  {:>9}  {:>7}  {:>9}  {}",
         "ID", "ms/frame", "calls", "max_ms", "name"
     );
     for (id, ms_f, calls, max_ms, label) in rows {
@@ -1445,13 +1459,175 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     let f = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    if f % 120 == 0 && PHASE_PROFILE_PATH.get().is_some() {
-        flush_phase_profile(f);
+    if PHASE_PROFILE_PATH.get().is_some() {
+        if f == 1400 {
+            reset_phase_profile(f);
+        } else if f % 120 == 0 {
+            flush_phase_profile(f);
+        }
     }
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)
+}
+
+/// In-memory CPU engine tuning detours for retail build 1.0.2.1 (`RETAIL_BUILD`):
+/// - `LARP_OPT_BATCH_WORKSTEAL=<chunk>` (2..=64): replaces the `lock xadd +1`
+///   entity work-stealing loop at `title+0x04EEA9A0` with chunked batch stealing
+///   plus hardware prefetching to eliminate cross-core cache-line bouncing.
+/// - `LARP_OPT_RAGE_JOB_CAP=<N>` (2..=16): detours `title+0x01AD0D60` (RAGE
+///   job thread-pool constructor), logs every pool created, and caps large
+///   worker pools (`orig >= 4 && orig > N`) to `N` threads via a stack copy
+///   of `PoolCfg` (safe even when `cfg` lives in read-only `.rdata`).
+static WORKSTEAL_ORIG: AtomicUsize = AtomicUsize::new(0);
+static WORKSTEAL_BASE: AtomicUsize = AtomicUsize::new(0);
+static WORKSTEAL_CHUNK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+extern "system" fn batch_worksteal_detour(ctx: *mut u32) {
+    use std::sync::atomic::AtomicU32;
+    let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+    let chunk = WORKSTEAL_CHUNK.load(Ordering::Relaxed).max(1);
+    // SAFETY: verified retail build addresses and exact struct layout of `0x04EEA9A0`.
+    unsafe {
+        let cursor = &*(ctx as *const AtomicU32);
+        let count = *ctx.add(1);
+        let frame_arg = *((base + 0x77AE494) as *const u32);
+        let entries = *((base + 0x77AE168) as *const *const u8);
+        let fast_a = base + 0x0007_92D0;
+        let fast_b = base + 0x0008_EEE0;
+        let fast_c = base + 0x04EE_AA70;
+        let fn_a: extern "system" fn(usize, usize, u32, u64) = std::mem::transmute(fast_a);
+        let fn_b: extern "system" fn(usize, usize, u32, u64) = std::mem::transmute(fast_b);
+        let fn_c: extern "system" fn(usize, usize, u32, u64) = std::mem::transmute(fast_c);
+        loop {
+            let start = cursor.fetch_add(chunk, Ordering::Relaxed);
+            if start >= count {
+                break;
+            }
+            let end = start.saturating_add(chunk).min(count);
+            for idx in start..end {
+                #[cfg(target_arch = "x86_64")]
+                if idx + 2 < end {
+                    let next_e = entries.add(((idx + 2) as usize) << 5);
+                    std::arch::x86_64::_mm_prefetch(next_e as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                }
+                let entry = entries.add((idx as usize) << 5);
+                let flags = *entry.add(0x0C);
+                let rdx: usize = if (flags & 1) != 0 { *(entry as *const usize) } else { 0 };
+                let obj_rcx = *((rdx + 0x28) as *const usize);
+                let r9 = (*(entry.add(0x10) as *const u64)) >> 8;
+                let vt = *(obj_rcx as *const usize);
+                let target = *((vt + 0x10) as *const usize);
+                if target == fast_a {
+                    fn_a(obj_rcx, rdx, frame_arg, r9);
+                } else if target == fast_b {
+                    fn_b(obj_rcx, rdx, frame_arg, r9);
+                } else if target == fast_c {
+                    fn_c(obj_rcx, rdx, frame_arg, r9);
+                } else {
+                    let vt_fn: extern "system" fn(usize, usize, u32, u64) = std::mem::transmute(target);
+                    vt_fn(obj_rcx, rdx, frame_arg, r9);
+                }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RagePoolCfg {
+    num_priorities: u32,
+    num_workers: u32,
+    thread_priority: u32,
+    pad: u32,
+    core_ids: *const u32,
+}
+
+static RAGE_POOL_ORIG: AtomicUsize = AtomicUsize::new(0);
+/// Per-pool worker caps: index 0 = `pool_id=0` (stock 8), index 1 = `pool_id=1` (stock 5).
+/// Value 0 = leave stock unchanged.
+static RAGE_POOL_CAPS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+extern "system" fn rage_pool_ctor_detour(this: usize, pool_id: u32, cfg: *const RagePoolCfg) {
+    // SAFETY: moved entry of `0x01AD0D60`, called with identical ABI and stack-copied `RagePoolCfg`.
+    unsafe {
+        let original: extern "system" fn(usize, u32, *const RagePoolCfg) =
+            std::mem::transmute(RAGE_POOL_ORIG.load(Ordering::Acquire));
+        if cfg.is_null() {
+            original(this, pool_id, cfg);
+            return;
+        }
+        let mut local = *cfg;
+        let orig_workers = local.num_workers;
+        let cap = RAGE_POOL_CAPS.get(pool_id as usize).map_or(0, |a| a.load(Ordering::Relaxed));
+        if cap >= 1 && orig_workers >= 2 && orig_workers > cap {
+            local.num_workers = cap;
+        }
+        tracing::info!(
+            pool_id,
+            priorities = local.num_priorities,
+            orig_workers,
+            used_workers = local.num_workers,
+            "hook: RAGE job worker pool initialized"
+        );
+        original(this, pool_id, &local);
+    }
+}
+
+pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if let Ok(v) = std::env::var("LARP_OPT_BATCH_WORKSTEAL")
+        && let Ok(chunk) = v.trim().parse::<u32>()
+        && (2..=64).contains(&chunk)
+    {
+        WORKSTEAL_BASE.store(base, Ordering::Relaxed);
+        WORKSTEAL_CHUNK.store(chunk, Ordering::Relaxed);
+        // `push r15; push r14; push r12; push rsi; push rdi; push rbx` (9 bytes, no RIP-relative).
+        const ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53];
+        // SAFETY: verified retail image hash and exact prologue bytes, before title threads start.
+        match unsafe {
+            larp_loader::detour(base + 0x04EE_A9A0, ENTRY, &[], batch_worksteal_detour as *const () as usize, &WORKSTEAL_ORIG)
+        } {
+            Ok(()) => tracing::info!(chunk, "hook: batch work-stealing detour placed at title+0x04eea9a0"),
+            Err(e) => tracing::warn!("hook: batch work-stealing detour not placed: {e}"),
+        }
+    }
+    if let Ok(v) = std::env::var("LARP_OPT_RAGE_JOB_CAP") {
+        let s = v.trim();
+        let mut any = false;
+        if let Some((a, b)) = s.split_once(':') {
+            if let Ok(c0) = a.trim().parse::<u32>() && (1..=16).contains(&c0) {
+                RAGE_POOL_CAPS[0].store(c0, Ordering::Relaxed);
+                any = true;
+            }
+            if let Ok(c1) = b.trim().parse::<u32>() && (1..=16).contains(&c1) {
+                RAGE_POOL_CAPS[1].store(c1, Ordering::Relaxed);
+                any = true;
+            }
+        } else if let Ok(cap) = s.parse::<u32>() && (2..=16).contains(&cap) {
+            RAGE_POOL_CAPS[0].store(cap, Ordering::Relaxed);
+            RAGE_POOL_CAPS[1].store(cap, Ordering::Relaxed);
+            any = true;
+        }
+        if any {
+            // `push r15; push r14; push r13; push r12` (8 bytes, no RIP-relative).
+            const ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+            // SAFETY: verified retail image hash and exact prologue bytes, before title threads start.
+            match unsafe {
+                larp_loader::detour(base + 0x01AD_0D60, ENTRY, &[], rage_pool_ctor_detour as *const () as usize, &RAGE_POOL_ORIG)
+            } {
+                Ok(()) => tracing::info!(
+                    p0 = RAGE_POOL_CAPS[0].load(Ordering::Relaxed),
+                    p1 = RAGE_POOL_CAPS[1].load(Ordering::Relaxed),
+                    "hook: RAGE job worker pool cap detour placed at title+0x01ad0d60"
+                ),
+                Err(e) => tracing::warn!("hook: RAGE job worker pool cap detour not placed: {e}"),
+            }
+        }
+    }
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a

@@ -742,6 +742,7 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        self.dedup_kept();
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
@@ -796,7 +797,42 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if self.kept.first() == Some(&FULL) {
+            return;
+        }
+        if g == FULL {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        if !self.kept.contains(&g) {
+            self.kept.push(g);
+        }
+    }
+
+    fn dedup_kept(&mut self) {
+        if self.kept.len() <= 1 {
+            self.orders_indirect = self.kept.first().is_some_and(|g| g.orders_indirect());
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            self.orders_indirect = true;
+            return;
+        }
+        let mut write = 0usize;
+        let mut orders_indirect = false;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].contains(&g) {
+                self.kept[write] = g;
+                write += 1;
+                orders_indirect |= g.orders_indirect();
+            }
+        }
+        self.kept.truncate(write);
+        self.orders_indirect = orders_indirect;
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
