@@ -1198,6 +1198,99 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
 static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+static PHASE_PROFILE_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PHASE_SUM_US: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_CALLS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_MAX_US: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static TICK_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TICK_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SKIP_PHASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static HALF_PHASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Per-phase staggered cadence: `(period << 8) | offset` (0 = every frame).
+/// Parsed from `LARP_PHASE_CADENCE=id:period:offset,...` so secondary passes
+/// are evenly distributed across frames instead of bunching on even frames.
+static PHASE_CADENCE: [std::sync::atomic::AtomicU16; 256] = [const { std::sync::atomic::AtomicU16::new(0) }; 256];
+
+fn parse_phase_cadence() -> bool {
+    let Ok(val) = std::env::var("LARP_PHASE_CADENCE") else {
+        return false;
+    };
+    let mut any = false;
+    for tok in val.split(',') {
+        let mut it = tok.trim().split(':');
+        let (Some(id_s), Some(per_s)) = (it.next(), it.next()) else { continue };
+        let off_s = it.next().unwrap_or("0");
+        if let (Ok(id), Ok(per), Ok(off)) = (id_s.parse::<usize>(), per_s.parse::<u16>(), off_s.parse::<u16>())
+            && id < 256
+            && per >= 2
+            && per <= 16
+        {
+            let packed = (per << 8) | (off % per);
+            PHASE_CADENCE[id].store(packed, Ordering::Relaxed);
+            any = true;
+        }
+    }
+    any
+}
+
+fn parse_phase_mask(env_name: &str, target: &[std::sync::atomic::AtomicU64; 4]) -> bool {
+    let Ok(val) = std::env::var(env_name) else {
+        return false;
+    };
+    let mut any = false;
+    for tok in val.split(',') {
+        if let Ok(id) = tok.trim().parse::<usize>()
+            && id < 256
+        {
+            target[id / 64].fetch_or(1u64 << (id % 64), Ordering::Relaxed);
+            any = true;
+        }
+    }
+    any
+}
+
+#[inline]
+fn phase_bit(mask: &[std::sync::atomic::AtomicU64; 4], id: u32) -> bool {
+    let id = id as usize;
+    id < 256 && (mask[id / 64].load(Ordering::Relaxed) & (1u64 << (id % 64))) != 0
+}
+
+fn flush_phase_profile(frame: u64) {
+    use std::fmt::Write as _;
+    let Some(path) = PHASE_PROFILE_PATH.get() else {
+        return;
+    };
+    let ticks = TICK_CALLS.load(Ordering::Relaxed).max(1);
+    let tick_avg_ms = TICK_SUM_US.load(Ordering::Relaxed) as f64 / (ticks as f64 * 1000.0);
+    let tick_max_ms = TICK_MAX_US.load(Ordering::Relaxed) as f64 / 1000.0;
+    let mut rows: Vec<(u32, f64, u64, f64, &str)> = Vec::new();
+    let names = PHASE_NAMES.get();
+    for id in 0..256usize {
+        let calls = PHASE_CALLS[id].load(Ordering::Relaxed);
+        if calls == 0 {
+            continue;
+        }
+        let sum_us = PHASE_SUM_US[id].load(Ordering::Relaxed);
+        let max_us = PHASE_MAX_US[id].load(Ordering::Relaxed);
+        let ms_per_frame = sum_us as f64 / (frame.max(1) as f64 * 1000.0);
+        let label = names.and_then(|v| v.get(id)).map_or("?", |x| x.0);
+        rows.push((id as u32, ms_per_frame, calls, max_us as f64 / 1000.0, label));
+    }
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let total_phase_ms: f64 = rows.iter().map(|r| r.1).sum();
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(
+        out,
+        "=== LARP RENDER PHASE + INGAME_TICK PROFILE ===\nframes={frame} ticks={ticks}\ningame_tick: avg={tick_avg_ms:.2} ms/frame (max={tick_max_ms:.2} ms)\ntotal_all_phases_cpu_sum (parallel across workers): {total_phase_ms:.2} ms/frame\n\n{:>4}  {:>9}  {:>7}  {:>9}  {}",
+        "ID", "ms/frame", "calls", "max_ms", "name"
+    );
+    for (id, ms_f, calls, max_ms, label) in rows {
+        let _ = writeln!(out, "{id:4}  {ms_f:9.3}  {calls:7}  {max_ms:9.2}  {label}");
+    }
+    let _ = std::fs::write(path, out);
+}
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
@@ -1207,20 +1300,52 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    if phase_bit(&SKIP_PHASES, id)
+        || (phase_bit(&HALF_PHASES, id) && (FRAME_COUNTER.load(Ordering::Relaxed) & 1) == 1)
+    {
+        return 0;
+    }
+    if (id as usize) < 256 {
+        let cad = PHASE_CADENCE[id as usize].load(Ordering::Relaxed);
+        if cad != 0 {
+            let period = (cad >> 8) as u64;
+            let offset = (cad & 0xFF) as u64;
+            if (FRAME_COUNTER.load(Ordering::Relaxed) % period) != offset {
+                return 0;
+            }
+        }
+    }
+    let prof = PHASE_PROFILE_PATH.get().is_some();
+    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let result = original(phase);
     larp_hle::cardzones::title_records(before);
+    if let Some(start) = t0
+        && (id as usize) < 256
+    {
+        let us = start.elapsed().as_micros() as u64;
+        PHASE_SUM_US[id as usize].fetch_add(us, Ordering::Relaxed);
+        PHASE_CALLS[id as usize].fetch_add(1, Ordering::Relaxed);
+        PHASE_MAX_US[id as usize].fetch_max(us, Ordering::Relaxed);
+    }
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client (or when `LARP_PHASE_PROFILE`,
+/// `LARP_SKIP_PHASES`, or `LARP_HALF_RATE_PHASES` is set): detours the
+/// title's call of a render phase in the image at `base`. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if let Ok(path) = std::env::var("LARP_PHASE_PROFILE")
+        && !path.trim().is_empty()
+    {
+        let _ = PHASE_PROFILE_PATH.set(path.trim().to_owned());
+    }
+    let any_skip = parse_phase_mask("LARP_SKIP_PHASES", &SKIP_PHASES);
+    let any_half = parse_phase_mask("LARP_HALF_RATE_PHASES", &HALF_PHASES);
+    let any_cad = parse_phase_cadence();
+    if !larp_tracy::ON && PHASE_PROFILE_PATH.get().is_none() && !any_skip && !any_half && !any_cad {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1295,9 +1420,16 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    let t0 = if PHASE_PROFILE_PATH.get().is_some() { Some(std::time::Instant::now()) } else { None };
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
+    if let Some(start) = t0 {
+        let us = start.elapsed().as_micros() as u64;
+        TICK_SUM_US.fetch_add(us, Ordering::Relaxed);
+        TICK_CALLS.fetch_add(1, Ordering::Relaxed);
+        TICK_MAX_US.fetch_max(us, Ordering::Relaxed);
+    }
     result
 }
 
@@ -1312,6 +1444,10 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    let f = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    if f % 120 == 0 && PHASE_PROFILE_PATH.get().is_some() {
+        flush_phase_profile(f);
+    }
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();

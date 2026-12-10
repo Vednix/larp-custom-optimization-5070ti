@@ -40,7 +40,7 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
@@ -48,26 +48,134 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
-    "rep movsb",
+    "cmp r8, 64",
+    "jb 2f",
+    ".p2align 4",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "vzeroupper",
+    "2:",
+    "cmp r8, 32",
+    "jb 3f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vzeroupper",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "3:",
+    "cmp r8, 16",
+    "jb 4f",
+    "movups xmm0, xmmword ptr [rdx]",
+    "movups xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "5:",
+    "test r8, r8",
+    "jz 7f",
+    "6:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 6b",
+    "7:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
+    "ret",
+    ".globl larp_read_in_place_fault",
+    "larp_read_in_place_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+);
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+std::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_read_in_place",
+    ".def larp_read_in_place; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place",
+    "larp_read_in_place:",
+    ".seh_endprologue",
+    ".globl larp_read_in_place_at",
+    "larp_read_in_place_at:",
+    "cmp r8, 64",
+    "jb 2f",
+    ".p2align 4",
+    "1:",
+    "movups xmm0, xmmword ptr [rdx]",
+    "movups xmm1, xmmword ptr [rdx + 16]",
+    "movups xmm2, xmmword ptr [rdx + 32]",
+    "movups xmm3, xmmword ptr [rdx + 48]",
+    "movups xmmword ptr [rcx], xmm0",
+    "movups xmmword ptr [rcx + 16], xmm1",
+    "movups xmmword ptr [rcx + 32], xmm2",
+    "movups xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 3f",
+    "movups xmm0, xmmword ptr [rdx]",
+    "movups xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "jmp 2b",
+    "3:",
+    "cmp r8, 8",
+    "jb 4f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "4:",
+    "test r8, r8",
+    "jz 6f",
+    "5:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 5b",
+    "6:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
+    "xor eax, eax",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
 );
@@ -77,8 +185,9 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    /// The copy body range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
 }
 
@@ -98,7 +207,10 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            let start = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            if rip < start || rip >= end {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             // Not expected (the source is known readable, the destination
