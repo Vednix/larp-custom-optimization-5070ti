@@ -5513,7 +5513,7 @@ mod tests {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: KeptSlots::new(slots_end as usize),
             next: Mutex::new((0, vec![true, false, false, false])),
             free: std::sync::atomic::AtomicU32::new(dynamic - 1),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),

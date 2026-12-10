@@ -2916,6 +2916,8 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            container_len: 0,
+            persisted: AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })
