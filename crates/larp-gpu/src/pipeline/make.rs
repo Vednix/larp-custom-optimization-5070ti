@@ -151,8 +151,11 @@ fn throttle_d3d_background_threads(priority: i32, pin_cpus: usize) -> (usize, us
                                 if GetThreadPriority(h) != priority && SetThreadPriority(h, priority) != 0 {
                                     did = true;
                                 }
-                                if affinity_mask != 0 && SetThreadAffinityMask(h, affinity_mask) != 0 {
-                                    did = true;
+                                if affinity_mask != 0 {
+                                    let prev_mask = SetThreadAffinityMask(h, affinity_mask);
+                                    if prev_mask != 0 && prev_mask != affinity_mask {
+                                        did = true;
+                                    }
                                 }
                                 if did {
                                     changed += 1;
