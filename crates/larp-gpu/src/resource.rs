@@ -3169,7 +3169,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::changed_texture(address, address + 1);
 }
 
 /// The kind of texture object [`object_at`] found.

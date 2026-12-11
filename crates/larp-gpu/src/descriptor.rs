@@ -742,7 +742,7 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// its high bits in [`SHAPE_INDEX`].
 #[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    if crate::perf_flags::opt_fast_shape_hash() {
+    if crate::perf_flags::opt_fast_descriptor() || crate::perf_flags::opt_fast_shape_hash() {
         return shape_hash_fast(shape);
     }
     let mut h = u64::from(shape.0);
@@ -841,9 +841,9 @@ thread_local! {
 fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let fast = crate::perf_flags::opt_fast_shape_hash();
-    let cap = if fast { SHAPE_NUMBERS_KEPT_FAST } else { SHAPE_NUMBERS_KEPT };
-    let h = if fast { shape_hash_fast(&shape) } else { shape_hash(&shape) };
+    let fast_tls = crate::perf_flags::opt_fast_shape_hash();
+    let cap = if fast_tls { SHAPE_NUMBERS_KEPT_FAST } else { SHAPE_NUMBERS_KEPT };
+    let h = shape_hash(&shape);
     let at = (h as usize) & (cap - 1);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
         Some(Some((kh, n, s))) if *kh == h && *s == shape => Some(*n),
@@ -1473,17 +1473,26 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
+#[repr(align(64))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// 256 cache-line-aligned stripes = 16 KiB, fitting comfortably inside Zen 3's
+/// 32 KiB L1D cache while cutting cross-thread descriptor write collisions 4x.
+const STRIPES: usize = 256;
+const LEGACY_STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    if crate::perf_flags::opt_fast_descriptor() {
+        &STRIPE[(slot ^ (slot >> 8)) & (STRIPES - 1)].0
+    } else {
+        &STRIPE[slot % LEGACY_STRIPES].0
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1562,9 +1571,32 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
+#[inline]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle.is_multiple_of(16) {
+        if N == 8 {
+            // SAFETY: 32-byte view descriptor slot aligned on 16 bytes; two 128-bit volatile loads.
+            let lo: [u32; 4] = unsafe {
+                std::mem::transmute((handle as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            let hi: [u32; 4] = unsafe {
+                std::mem::transmute(((handle + 16) as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            let mut words = [0u32; N];
+            words[..4].copy_from_slice(&lo);
+            words[4..8].copy_from_slice(&hi);
+            return words;
+        }
+        if N == 3 {
+            // SAFETY: >=16-byte descriptor slot aligned on 16 bytes; one 128-bit volatile load.
+            let lo: [u32; 4] = unsafe {
+                std::mem::transmute((handle as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            let mut words = [0u32; N];
+            words.copy_from_slice(&lo[..3]);
+            return words;
+        }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
             // SAFETY: inside the slot (16 bytes at least, 32 for a view's

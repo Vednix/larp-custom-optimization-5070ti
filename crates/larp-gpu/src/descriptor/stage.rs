@@ -587,6 +587,10 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Buffer-only change sequence (`shadow`, `pieces`, `bufobj`): placed-texture
+/// events (`texevents`, `resource`) advance [`SEQ`] for staged texture views
+/// without invalidating `draw::Memo` or `draw::State::input_buffers`.
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// The host copy that answers for addresses in `[start, end)` may be
@@ -596,6 +600,18 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    changed_inner(start, end, true);
+}
+
+/// Placed-texture change at `[start, end)`: invalidates staged texture views
+/// meeting the range without flushing buffer-only `draw::Memo` / `input_buffers`
+/// caches when `LARP_OPT_FAST_DESCRIPTOR` is active.
+pub(crate) fn changed_texture(start: u64, end: u64) {
+    let bump_buffer = !crate::perf_flags::opt_fast_descriptor();
+    changed_inner(start, end, bump_buffer);
+}
+
+fn changed_inner(start: u64, end: u64, is_buffer: bool) {
     if end <= start {
         return;
     }
@@ -603,6 +619,9 @@ pub(crate) fn changed(start: u64, end: u64) {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
+        if is_buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
         if log.len() == LOG {
             log.pop_front();
@@ -707,6 +726,17 @@ pub(crate) fn moved() -> u64 {
 /// is.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// Sequence of buffer-copy range changes (`shadow`, `pieces`, `bufobj`) for
+/// `draw::Memo` and `draw::State::input_buffers`.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    if crate::perf_flags::opt_fast_descriptor() {
+        BUFFER_SEQ.load(SeqCst)
+    } else {
+        SEQ.load(SeqCst)
+    }
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -839,10 +869,15 @@ struct Entry {
     /// stored before the key that names its slot, and cleared or replaced
     /// before the view is let go ([`retire`]); null none.
     view: AtomicPtr<Kept>,
+    /// Cached `Kept::key` stored in the same 64-byte cache line under `kept`'s
+    /// lock before `key` is published, avoiding a cold `*const Kept` L3 cache
+    /// dereference on every `kept_answering` / `take_entry` hit.
+    kept_key: AtomicU64,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+const _: () = assert!(std::mem::size_of::<Entry>() == 64);
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1470,7 +1505,23 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
         return None;
     }
     let kept = e.view.load(Acquire).cast_const();
-    (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+    if kept.is_null() {
+        return None;
+    }
+    if crate::perf_flags::opt_fast_descriptor() {
+        let k_key = e.kept_key.load(Acquire);
+        let matches = match words {
+            Some(w) => k_key == w,
+            None => (k_key >> 32) as u32 == generation,
+        };
+        // `Live` guarantees `staged.index` (`key as u32`) cannot recycle while
+        // a list is live, so `e.key == key` after reading `view` & `kept_key`
+        // proves both belong to `kept` without touching `*kept`'s cache line.
+        if matches && e.key.load(Acquire) == key {
+            return Some(kept);
+        }
+    }
+    kept_answers(live_ref(kept), key, generation, words).then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -1479,6 +1530,7 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// this returns, and the caller retires it ([`retire`]).
 fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
+    e.kept_key.store(kept.key, Release);
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
@@ -2193,6 +2245,7 @@ fn sweep_table_incremental(
             e.used.store(0, Relaxed);
             // Its key cleared, then its place: it answers no more, and
             // ends.
+            e.kept_key.store(0, Release);
             e.view.store(std::ptr::null_mut(), Release);
             if let Some(kept) = held.take() {
                 count(let_go);

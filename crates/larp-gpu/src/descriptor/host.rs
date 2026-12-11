@@ -224,6 +224,14 @@ impl KeptSlots<ID3D12Resource> {
         .unwrap_or(false)
     }
 
+    #[inline]
+    fn is_empty_fast(&self, index: usize) -> bool {
+        self.raw_ptrs
+            .as_ref()
+            .and_then(|ptrs| ptrs.get(index))
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+
     fn replace_if_different_raw(&self, index: usize, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
         use windows::core::Interface;
         let want = resource.as_raw() as usize;
@@ -1772,6 +1780,13 @@ impl HostHeap {
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
+        if crate::perf_flags::opt_fast_descriptor() && self.held_by_lists(index) {
+            use windows::core::Interface;
+            let raw = resource.as_raw() as usize;
+            if crate::heapfeed::is_immortal_fed_raw(raw) && self.kept.is_empty_fast(index as usize) {
+                return;
+            }
+        }
         if let Some(old) = self.kept.replace_if_different_raw(index as usize, resource) {
             // As in `keep`.
             crate::host::retire(old);

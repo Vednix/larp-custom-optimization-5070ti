@@ -960,6 +960,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
+        {
+            use windows::core::Interface;
+            FED_RAW_PTR.store(shadow.buffer.as_raw() as usize, Ordering::Release);
+        }
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
@@ -990,6 +994,54 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
 /// made once and never let go (the feed holds it for the run), so what
 /// is made on its buffer or answers with it needs no count of its own.
 static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
+static FED_RAW_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FED_GRID_RAW_PTRS: [std::sync::atomic::AtomicUsize; 8] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+
+/// Registers a placed `Shadow::on_element` grid buffer of the immortal fed heap.
+pub(crate) fn note_immortal_grid_buffer(buffer: &ID3D12Resource) {
+    use windows::core::Interface;
+    let raw = buffer.as_raw() as usize;
+    if raw == 0 {
+        return;
+    }
+    for slot in &FED_GRID_RAW_PTRS {
+        let cur = slot.load(Ordering::Relaxed);
+        if cur == raw {
+            return;
+        }
+        if cur == 0 && slot.compare_exchange(0, raw, Ordering::Release, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Whether `raw` (`ID3D12Resource::as_raw() as usize`) is the immortal fed-heap
+/// buffer (or one of its `on_element` grid buffers), which lives in [`FED`] for
+/// the entire run and therefore needs no per-slot COM refcount or retirement.
+#[inline]
+pub(crate) fn is_immortal_fed_raw(raw: usize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let fed = FED_RAW_PTR.load(Ordering::Acquire);
+    if fed == 0 {
+        return false;
+    }
+    if raw == fed {
+        return true;
+    }
+    for slot in &FED_GRID_RAW_PTRS {
+        let g = slot.load(Ordering::Acquire);
+        if g == 0 {
+            break;
+        }
+        if g == raw {
+            return true;
+        }
+    }
+    false
+}
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {

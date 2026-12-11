@@ -580,8 +580,14 @@ impl Asker {
     }
 }
 
-/// Slots of a [`Memo`].
+/// Slots of a [`Memo`] (64 slots = 1.5 KiB, L1D-resident, tracked by a `u64` occupancy mask).
 const MEMO_SLOTS: usize = 64;
+
+#[inline]
+fn memo_slot(address: u64, len: u64) -> usize {
+    let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 58) as usize % MEMO_SLOTS
+}
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -597,8 +603,8 @@ const MEMO_SLOTS: usize = 64;
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
-    /// Slots that hold an answer.
-    filled: usize,
+    /// Bitmask of occupied slots in `0..64` so `clear()` drops only populated entries.
+    occupied: u64,
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
@@ -606,9 +612,18 @@ struct Memo {
 
 impl Memo {
     fn clear(&mut self) {
-        if self.filled > 0 {
-            self.slots.iter_mut().for_each(|s| *s = None);
-            self.filled = 0;
+        let mut mask = self.occupied;
+        if mask != 0 {
+            if crate::perf_flags::opt_fast_descriptor() {
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    self.slots[idx] = None;
+                    mask &= mask - 1;
+                }
+            } else {
+                self.slots.iter_mut().for_each(|s| *s = None);
+            }
+            self.occupied = 0;
         }
     }
 
@@ -640,7 +655,7 @@ impl Memo {
             }
             return Some(fed);
         }
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -650,8 +665,7 @@ impl Memo {
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
-        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = memo_slot(address, len);
         if let Some((a, l, _)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -684,9 +698,7 @@ impl Memo {
             1,
         );
         let found = crate::shadow::find(address, len)?;
-        if self.slots[i].is_none() {
-            self.filled += 1;
-        }
+        self.occupied |= 1u64 << i;
         self.slots[i] = Some((address, len, found));
         self.slots[i].as_ref().map(|(_, _, s)| s)
     }
@@ -722,7 +734,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -732,8 +744,7 @@ impl Memo {
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
-        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = memo_slot(address, len);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -766,9 +777,7 @@ impl Memo {
         );
         let found = crate::shadow::find(address, len);
         if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
+            self.occupied |= 1u64 << i;
             self.slots[i] = Some((address, len, shadow.clone()));
         }
         found
@@ -815,7 +824,10 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        let now = match range {
+            Some(_) => crate::descriptor::stage::seq(),
+            None => crate::descriptor::stage::buffer_seq(),
+        };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -2139,6 +2151,11 @@ struct WatchIndex {
 }
 
 impl WatchIndex {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.levels.iter().all(|m| m.is_empty()) && self.overflow.is_empty()
+    }
+
     fn level_and_bucket(watch: (u64, u64)) -> Option<(usize, u64)> {
         let len = watch.1.checked_sub(watch.0).filter(|&l| l > 0)?;
         for (level, &shift) in WATCH_SHIFTS.iter().enumerate() {
@@ -3782,7 +3799,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);

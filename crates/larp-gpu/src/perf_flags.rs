@@ -187,6 +187,16 @@ pub(crate) fn opt_heapfeed_fast() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_fast_descriptor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_DESCRIPTOR",
+        "4096-stripe descriptor seqlock + inline Entry kept_key + immortal fed keep_shown + buffer_seq Memo",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

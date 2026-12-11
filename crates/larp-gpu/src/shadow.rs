@@ -2311,6 +2311,9 @@ impl Shadow {
             bytes >> 20,
             end >> 20
         );
+        if self.fed {
+            crate::heapfeed::note_immortal_grid_buffer(&buffer);
+        }
         made.push((from, buffer.clone()));
         Some((buffer, at, bytes))
     }
