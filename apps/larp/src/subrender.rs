@@ -108,8 +108,9 @@ impl Live {
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-const TRACK_TLS_SLOTS: usize = 512;
+const TRACK_TLS_SLOTS: usize = 1024;
 const SHADOW_TLS_SLOTS: usize = 64;
 
 thread_local! {
@@ -153,7 +154,10 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
         } else {
             drop(guard);
             let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-            let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+            let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| {
+                TRACK_COUNT.fetch_add(1, Ordering::Release);
+                Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6]))
+            });
             std::ptr::from_ref(cells)
         }
     };
@@ -166,6 +170,9 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
+    if TRACK_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);

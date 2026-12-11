@@ -177,6 +177,16 @@ pub(crate) fn opt_striped_draw_counts() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_heapfeed_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_HEAPFEED_FAST",
+        "cached non-NT scratch copies without zero-fill + unlocked parallel large fed-heap uploads",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

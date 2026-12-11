@@ -250,6 +250,7 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 /// A host view in a staging slot, with the host resource it shows. Its
 /// slot is given back and its resource let go when its kept view is
 /// dropped, which only the order of lists does ([`retire`]).
+#[repr(C)]
 pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
@@ -771,13 +772,14 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+/// Hot read-only validation fields (`key`, `staged`, `stamp`, `met`) are packed
+/// into the first 64-byte cache line (`#[repr(C)]`) to avoid a cold cache miss
+/// at `+0x15c` on every `take_entry` / `kept_answers` lookup.
+#[repr(C)]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
     /// The record's words (generation above, `i` below).
     key: u64,
-    /// The addresses whose changes the view is made again for ([`range`]).
-    range: Option<(u64, u64)>,
+    staged: Staged,
     /// [`SEQ`] when its making began: every change up to it was there for
     /// the making to see.
     stamp: u64,
@@ -785,6 +787,11 @@ pub(crate) struct Kept {
     /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
     /// answers no more.
     met: AtomicBool,
+    /// The addresses whose changes the view is made again for ([`range`]).
+    range: Option<(u64, u64)>,
+    /// Kept by address: the frame of its last use plus one.
+    used: AtomicU64,
+    view: View,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -800,8 +807,6 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
-    /// Kept by address: the frame of its last use plus one.
-    used: AtomicU64,
 }
 
 impl Drop for Kept {
@@ -820,6 +825,7 @@ impl Drop for Kept {
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
+#[repr(align(64))]
 struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.

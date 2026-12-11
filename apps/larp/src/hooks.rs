@@ -1413,14 +1413,17 @@ fn flush_phase_profile(frame: u64) {
     }
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let total_phase_ms: f64 = rows.iter().map(|r| r.1).sum();
+    let wake_us = RAGE_WAKE_USERSPACE.load(Ordering::Relaxed);
+    let wake_kern = RAGE_WAKE_KERNEL.load(Ordering::Relaxed);
     let mut out = String::with_capacity(8192);
     let _ = writeln!(
         out,
-        "=== LARP RENDER PHASE + INGAME_TICK PROFILE ===\nframes={span_frames} (total={frame}) ticks={ticks}\ningame_tick: avg={tick_avg_ms:.2} ms/frame (max={tick_max_ms:.2} ms)\ntotal_all_phases_cpu_sum (parallel across workers): {total_phase_ms:.2} ms/frame\n\n{:>4}  {:>9}  {:>7}  {:>9}  {}",
-        "ID", "ms/frame", "calls", "max_ms", "name"
+        "=== LARP RENDER PHASE + INGAME_TICK PROFILE ===\nframes={span_frames} (total={frame}) ticks={ticks}\ningame_tick: avg={tick_avg_ms:.2} ms/frame (max={tick_max_ms:.2} ms)\ntotal_all_phases_cpu_sum (parallel across workers): {total_phase_ms:.2} ms/frame\nrage_wake: userspace={wake_us} kernel={wake_kern}\n\n{:>4}  {:>9}  {:>7}  {:>9}  {:>10}  {}",
+        "ID", "ms/frame", "calls", "max_ms", "fn_rva", "name"
     );
     for (id, ms_f, calls, max_ms, label) in rows {
-        let _ = writeln!(out, "{id:4}  {ms_f:9.3}  {calls:7}  {max_ms:9.2}  {label}");
+        let rva = PHASE_FN_RVA[id as usize].load(Ordering::Relaxed);
+        let _ = writeln!(out, "{id:4}  {ms_f:9.3}  {calls:7}  {max_ms:9.2}  {rva:#010x}  {label}");
     }
     let _ = std::fs::write(path, out);
 }
@@ -1449,6 +1452,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         }
     }
     let prof = PHASE_PROFILE_PATH.get().is_some();
+    if prof && (id as usize) < 256 && PHASE_FN_RVA[id as usize].load(Ordering::Relaxed) == 0 {
+        let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+        // SAFETY: `phase + 0x8` holds the phase's target function pointer (`0x1443c3893: mov rax, [rcx+8]`).
+        let fn_ptr = unsafe { ((phase + 8) as *const usize).read_unaligned() };
+        if base != 0 && fn_ptr > base {
+            PHASE_FN_RVA[id as usize].store(fn_ptr - base, Ordering::Relaxed);
+        }
+    }
     let t0 = if prof { Some(std::time::Instant::now()) } else { None };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
@@ -1806,6 +1817,127 @@ extern "system" fn prefetch_entities_detour() {
     }
 }
 
+static PHASE_FN_RVA: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static RAGE_WAKE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static RAGE_WAKE_SPIN_ITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(160);
+static RAGE_WAKE_USERSPACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RAGE_WAKE_KERNEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replacement for RAGE9's idle worker wait sequence (`0x0221_C398..0x0221_C3C2`).
+/// Uses a race-free 3-state protocol on `slot->awake` (`+0x10`):
+///   `1` = running, `2` = spinning briefly in user-space, `0` = asleep in kernel `WaitForSingleObject`.
+/// Eliminates the `SetEvent` + `WaitForSingleObject` kernel syscall round-trip (~5–15 us)
+/// whenever a follow-up job arrives within the short user-space spin window (~5 us).
+extern "system" fn rage_worker_wait(slot: usize, pool: usize) -> usize {
+    use std::sync::atomic::AtomicU32;
+    let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+    let spin_iters = RAGE_WAKE_SPIN_ITERS.load(Ordering::Relaxed);
+    // SAFETY: verified retail build 1.0.2.1 worker loop registers (`rsi = slot`, `rdi = pool`)
+    // and exact RVAs (`0x04D9_D9F0` = queue pop, `0x0017_84D0` = WaitForSingleObject(h, INFINITE)).
+    unsafe {
+        let awake = &*((slot + 0x10) as *const AtomicU32);
+        let running = &*((pool + 0x20) as *const AtomicU32);
+        let pop_job: extern "system" fn(usize) -> usize = std::mem::transmute(base + 0x04D9_D9F0);
+        let wait_event: extern "system" fn(usize) = std::mem::transmute(base + 0x0017_84D0);
+
+        awake.store(2, Ordering::SeqCst);
+        let job = pop_job(pool);
+        if job != 0 {
+            awake.store(1, Ordering::Release);
+            return job;
+        }
+        for _ in 0..spin_iters {
+            if awake.load(Ordering::Acquire) == 1 {
+                return pop_job(pool);
+            }
+            if running.load(Ordering::Relaxed) == 0 {
+                awake.store(0, Ordering::Release);
+                return 0;
+            }
+            std::hint::spin_loop();
+        }
+        if awake.compare_exchange(2, 0, Ordering::SeqCst, Ordering::Acquire).is_err() {
+            // Waker already flipped `2 -> 1` in user-space without calling SetEvent!
+            return pop_job(pool);
+        }
+        let job = pop_job(pool);
+        if job != 0 {
+            awake.store(1, Ordering::Release);
+            return job;
+        }
+        if running.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let h_event = *((slot + 0x18) as *const usize);
+        wait_event(h_event);
+        awake.store(1, Ordering::Release);
+        0
+    }
+}
+
+/// Replacement for RAGE9's `wake_workers(pool, needed)` (`0x04DA_4240`).
+/// Wakes user-space spinning workers (`state == 2`) with a single atomic CAS (`2 -> 1`)
+/// and ZERO `SetEvent` kernel syscalls; falls back to `SetEvent` (`0x0000_5930`) only for
+/// workers actually asleep in kernel (`state == 0`).
+extern "system" fn rage_wake_workers_detour(pool: usize, needed: i32) {
+    use std::sync::atomic::AtomicU32;
+    if pool == 0 || needed <= 0 {
+        return;
+    }
+    let base = WORKSTEAL_BASE.load(Ordering::Relaxed);
+    // SAFETY: verified retail build 1.0.2.1 `RagePool` layout (`+0x00 = slots*`, `+0x14 = count`,
+    // slot stride `0x40`, `slot+0x10 = awake: u32`, `slot+0x18 = hEvent: HANDLE`).
+    unsafe {
+        let count = *((pool + 0x14) as *const u32) as usize;
+        if count == 0 {
+            return;
+        }
+        let slots = *(pool as *const usize);
+        if slots == 0 {
+            return;
+        }
+        let mut need = needed.min(count as i32);
+        for i in 0..count {
+            let st = (*((slots + i * 0x40 + 0x10) as *const AtomicU32)).load(Ordering::Acquire);
+            if st == 1 {
+                need -= 1;
+                if need <= 0 {
+                    return;
+                }
+            }
+        }
+        // Pass 1: wake spinning workers (`2 -> 1`) purely in user space (0 kernel syscalls).
+        for i in 0..count {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const AtomicU32);
+            if awake.load(Ordering::Relaxed) == 2
+                && awake.compare_exchange(2, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+            {
+                RAGE_WAKE_USERSPACE.fetch_add(1, Ordering::Relaxed);
+                need -= 1;
+                if need <= 0 {
+                    return;
+                }
+            }
+        }
+        // Pass 2: wake kernel-sleeping workers (`0 -> 1`) via real SetEvent thunk.
+        let set_event: extern "system" fn(usize) = std::mem::transmute(base + 0x0000_5930);
+        for i in 0..count {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+            {
+                let h_event = *((slots + i * 0x40 + 0x18) as *const usize);
+                set_event(h_event);
+                RAGE_WAKE_KERNEL.fetch_add(1, Ordering::Relaxed);
+                need -= 1;
+                if need <= 0 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD {
         return;
@@ -1888,6 +2020,61 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
                 ),
                 Err(e) => tracing::warn!("hook: RAGE job worker pool cap detour not placed: {e}"),
             }
+        }
+    }
+    // Adaptive user-space spin + zero-syscall wake for RAGE9 job worker pools (`0x0221c398` + `0x04da4240`).
+    // Default OFF on 8C/16T CPUs (spinning idle RAGE9 workers steals SMT ports from critical-path phases);
+    // opt-in via `LARP_OPT_FAST_RAGE_WAKE=160` on 12C+/16C+ CPUs.
+    let wake_spin: u32 = match std::env::var("LARP_OPT_FAST_RAGE_WAKE") {
+        Ok(v) => {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                0
+            } else if let Ok(n) = s.parse::<u32>() {
+                if n == 1 { 160 } else { n.clamp(16, 4000) }
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    };
+    if wake_spin > 0 {
+        RAGE_WAKE_SPIN_ITERS.store(wake_spin, Ordering::Relaxed);
+        const ENTRY_WAKE: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20];
+        const OLD_WAIT_42: [u8; 42] = [
+            0x31, 0xc0, 0x87, 0x46, 0x10, 0x48, 0x89, 0xf9, 0xe8, 0x4b, 0x16, 0xb8, 0x02, 0x48, 0x85,
+            0xc0, 0x74, 0x0f, 0x48, 0x89, 0xc3, 0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00, 0xe9, 0x9b,
+            0xfe, 0xff, 0xff, 0x48, 0x8b, 0x4e, 0x18, 0xe8, 0x0e, 0xc1, 0xf5, 0xfd,
+        ];
+        let fn_addr = (rage_worker_wait as *const () as usize as u64).to_le_bytes();
+        let mut new_wait = [0x90u8; 42];
+        // mov rcx, rsi; mov rdx, rdi; movabs rax, rage_worker_wait; call rax;
+        // test rax, rax; je +8; mov rbx, rax; jmp 0x0221c254 (rel32 = -0x163)
+        new_wait[0..6].copy_from_slice(&[0x48, 0x89, 0xf1, 0x48, 0x89, 0xfa]);
+        new_wait[6..8].copy_from_slice(&[0x48, 0xb8]);
+        new_wait[8..16].copy_from_slice(&fn_addr);
+        new_wait[16..26].copy_from_slice(&[0xff, 0xd0, 0x48, 0x85, 0xc0, 0x74, 0x08, 0x48, 0x89, 0xc3]);
+        new_wait[26..31].copy_from_slice(&[0xe9, 0x9d, 0xfe, 0xff, 0xff]);
+        // SAFETY: verified retail build 1.0.2.1 exact bytes at `0x04da4240` and `0x0221c398..0x0221c3c2`,
+        // installed before any title worker threads start.
+        let r_wake = unsafe {
+            larp_loader::detour(
+                base + 0x04DA_4240,
+                ENTRY_WAKE,
+                &[],
+                rage_wake_workers_detour as *const () as usize,
+                &RAGE_WAKE_ORIG,
+            )
+        };
+        match r_wake {
+            Ok(()) => match unsafe { larp_loader::patch(base + 0x0221_C398, &OLD_WAIT_42, &new_wait) } {
+                Ok(()) => tracing::info!(
+                    spin_iters = wake_spin,
+                    "hook: RAGE9 adaptive user-space worker wake/wait installed at title+0x0221c398 & +0x04da4240 (LARP_OPT_FAST_RAGE_WAKE)"
+                ),
+                Err(e) => tracing::warn!("hook: RAGE9 worker wait patch failed: {e}"),
+            },
+            Err(e) => tracing::warn!("hook: RAGE9 wake_workers detour not placed: {e}"),
         }
     }
 }

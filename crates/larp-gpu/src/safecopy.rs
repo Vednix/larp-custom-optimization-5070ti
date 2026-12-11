@@ -72,7 +72,7 @@ std::arch::global_asm!(
     ".p2align 4",
     ".globl larp_read_in_place_nt",
     "larp_read_in_place_nt:",
-    "cmp r8, 2048",
+    "cmp r8, 4096",
     "jae 20f",
     "cmp r8, 128",
     "jb 10f",
@@ -473,6 +473,23 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { call_read_in_place(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        false
+    }
+}
+
+/// Like [`copy_known`], but always uses cached AVX2 stores (`larp_read_in_place`,
+/// never `vmovntdq` + `sfence`), for normal cached-RAM destinations such as
+/// `heapfeed::Feed::scratch` that are read back on the CPU shortly after.
+pub(crate) fn copy_known_cached(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        // SAFETY: `dst` is the caller's mapped writable cached RAM of `len` bytes.
+        unsafe { larp_read_in_place(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

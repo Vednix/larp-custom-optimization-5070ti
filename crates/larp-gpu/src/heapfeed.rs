@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -601,6 +601,24 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+/// Number of unlocked parallel upload copies (`> SMALL_MAX`) currently writing
+/// into exclusive `Staging` upload slices outside `FEED.lock()`.
+/// `drain_for_send` waits for this to hit zero before submitting the copy list.
+static IN_FLIGHT_COPIES: AtomicU32 = AtomicU32::new(0);
+
+/// Like [`take`], but for cached system-RAM destinations (`scratch`, `model`,
+/// `block_buf`): avoids `vmovntdq` + `sfence` so the destination stays hot in L1/L2.
+fn take_cached(src: usize, dst: *mut u8, len: usize) {
+    if crate::safecopy::copy_known_cached(src as *const u8, dst, len) {
+        return;
+    }
+    count(FAULTED, 1);
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+}
+
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
@@ -791,17 +809,36 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        deferred: Option<&mut Vec<(usize, *mut u8, usize)>>,
+    ) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        let fast = crate::perf_flags::opt_heapfeed_fast();
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            if fast {
+                self.scratch.reserve(byte_len);
+                // SAFETY: `scratch` has capacity for `scratch_off + byte_len` and
+                // `take_cached` writes every byte in `[scratch_off..scratch_off + byte_len)`
+                // (or fills with zeros on kernel fallback) before `set_len`.
+                unsafe {
+                    take_cached(from, self.scratch.as_mut_ptr().add(scratch_off), byte_len);
+                    self.scratch.set_len(scratch_off + byte_len);
+                }
+            } else {
+                self.scratch.resize(scratch_off + byte_len, 0);
+                // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
+                take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -843,11 +880,21 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), byte_len);
+            take_cached(from, beside.as_mut_ptr(), byte_len);
             // SAFETY: `data` is mapped upload memory of `byte_len` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            return Ok(());
+        }
+        if fast
+            && let Some(out_deferred) = deferred
+        {
+            // Cut & queue under the lock, then copy `[from..to)` into our exclusive
+            // `data` upload slice AFTER releasing `FEED.lock()`, guarded by `IN_FLIGHT_COPIES`.
+            IN_FLIGHT_COPIES.fetch_add(1, Ordering::AcqRel);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            out_deferred.push((from, data, byte_len));
             return Ok(());
         }
         take(from, data, byte_len);
@@ -886,7 +933,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1097,6 +1144,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let mut deferred: Vec<(usize, *mut u8, usize)> = Vec::new();
     loop {
         let mut feed = feed();
         #[cfg(feature = "diagnostics")]
@@ -1115,7 +1163,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, Some(&mut deferred)) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -1143,6 +1191,13 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        // Perform large upload copies in parallel OUTSIDE `FEED.lock()`.
+        if !deferred.is_empty() {
+            for (src, dst, n) in deferred.drain(..) {
+                take(src, dst, n);
+                IN_FLIGHT_COPIES.fetch_sub(1, Ordering::Release);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
@@ -2223,13 +2278,17 @@ fn take_queued_pieces<T>(
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
-    let (mut guard, held) = loop {
+    let mut guard = loop {
         let mut guard = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Err(want) = guard.flush_pending(&mut made) else {
-            break (guard, held);
+            #[cfg(feature = "diagnostics")]
+            let _ = held;
+            break guard;
         };
         drop(guard);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         drop(made.take());
         if let Some(m) = want.make() {
@@ -2243,12 +2302,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         // `scratch` so bytes from already-flushed blocks do not pin
         // `SCRATCH_CAP` on subsequent small writes.
         let mut guard = feed();
-        let held = std::time::Instant::now();
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
         }
-        break (guard, held);
+        break guard;
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     let out = if guard.queued.is_empty() {
@@ -2259,8 +2317,14 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
+    // Ensure any parallel unlocked large upload copies into `queued`'s slices
+    // have completed before the D3D12 copy queue reads them.
+    if out.is_some() {
+        while IN_FLIGHT_COPIES.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
     out
 }
 
