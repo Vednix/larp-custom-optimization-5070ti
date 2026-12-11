@@ -223,13 +223,40 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+fn opt_rebar_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OPT_REBAR_STAGING")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn allocate_staging<T>(
+    prefer_card_mapped: bool,
+    within_budget: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if prefer_card_mapped && within_budget() {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = allocate_staging(
+            crate::host::on_wine() || opt_rebar_staging(),
+            || crate::cardmem::may_place(bytes),
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
