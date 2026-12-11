@@ -38,6 +38,111 @@ use std::time::{Duration, Instant};
 use super::{PipelineKey, Shader};
 use super::host::{GraphicsState, HostPipeline};
 
+/// `LARP_D3D_BG_THROTTLE`: lowers OS priority of NVIDIA/D3D12 `"D3D Background Thread*"`
+/// threads once menu-hold preloading completes so background driver shader optimization
+/// cannot preempt RAGE9 simulation/subrender threads on 8-core CPUs.
+/// - `1` / `idle`: `THREAD_PRIORITY_IDLE` (-15)
+/// - `low` / `lowest`: `THREAD_PRIORITY_LOWEST` (-2)
+fn d3d_bg_throttle_priority() -> Option<i32> {
+    static PRIO: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        let v = std::env::var("LARP_D3D_BG_THROTTLE").ok()?;
+        let s = v.trim().to_ascii_lowercase();
+        if s == "1" || s == "idle" || s == "true" {
+            Some(-15)
+        } else if s == "low" || s == "lowest" || s == "2" {
+            Some(-2)
+        } else {
+            None
+        }
+    })
+}
+
+fn throttle_d3d_background_threads(priority: i32) -> usize {
+    use std::ffi::c_void;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+        fn GetThreadDescription(thread: isize, desc: *mut *mut u16) -> i32;
+        fn GetThreadPriority(thread: isize) -> i32;
+        fn SetThreadPriority(thread: isize, prio: i32) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    // SAFETY: Win32 ToolHelp + thread priority query/set restricted to threads of our own process.
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut changed = 0usize;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32_owner_process_id == pid {
+                    let h = OpenThread(
+                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+                        0,
+                        entry.th32_thread_id,
+                    );
+                    if h != 0 {
+                        let mut desc_ptr: *mut u16 = std::ptr::null_mut();
+                        if GetThreadDescription(h, &mut desc_ptr) >= 0 && !desc_ptr.is_null() {
+                            let mut len = 0usize;
+                            while len < 128 && *desc_ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc_ptr, len));
+                            LocalFree(desc_ptr.cast());
+                            if name.starts_with("D3D Background Thread") {
+                                if GetThreadPriority(h) != priority && SetThreadPriority(h, priority) != 0 {
+                                    changed += 1;
+                                }
+                            }
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                entry.dw_size = size_of::<ThreadEntry32>() as u32;
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        changed
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -1801,9 +1906,20 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_bg_throttle = Instant::now();
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if !HOLD.load(Ordering::Relaxed)
+                && let Some(prio) = d3d_bg_throttle_priority()
+                && last_bg_throttle.elapsed() >= Duration::from_secs(5)
+            {
+                last_bg_throttle = Instant::now();
+                let n = throttle_d3d_background_threads(prio);
+                if n > 0 {
+                    tracing::info!(throttled = n, priority = prio, "pipelines (LARP_D3D_BG_THROTTLE): lowered D3D Background Thread priority");
+                }
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1861,6 +1977,11 @@ fn progress() {
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
+                    }
+                    if let Some(prio) = d3d_bg_throttle_priority() {
+                        let n = throttle_d3d_background_threads(prio);
+                        last_bg_throttle = Instant::now();
+                        tracing::info!(throttled = n, priority = prio, "pipelines (LARP_D3D_BG_THROTTLE): lowered D3D Background Thread priority after preload");
                     }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);

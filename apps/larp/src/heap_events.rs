@@ -17,6 +17,49 @@ use larp_hle::heapfeed::{self, Event};
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
+fn opt_no_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OPT_NO_CLWB")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+fn opt_simd_viewfinish() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_OPT_SIMD_VIEWFINISH")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+/// `LARP_OPT_FAST_MATBIND`:
+/// - `1`: flat-cached offsets + shift-by-4 handle indexing (keeps `lock or` fence)
+/// - `2`: asymmetric Windows `FlushProcessWriteBuffers()` barrier in `Setting::new`
+///        so `material_binding` avoids the per-draw StoreLoad fence altogether
+fn opt_fast_matbind() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("LARP_OPT_FAST_MATBIND")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    })
+}
+
+static SETTING_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn flush_process_write_buffers() {
+    unsafe extern "system" {
+        fn FlushProcessWriteBuffers();
+    }
+    // SAFETY: standard Win32 kernel32 API guaranteeing a full StoreLoad barrier across all threads.
+    unsafe { FlushProcessWriteBuffers() };
+}
+
 thread_local! {
     /// Reused on the update thread: the card-owned frame-heap ranges at each flip.
     static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
@@ -200,6 +243,11 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
+    if opt_no_clwb() {
+        // `xmem_cache_writeback_range` (`0x4e4b670`) only executes a `clwb [rcx]` loop and returns void.
+        // On PC with `heapfeed` active, CPU caches are coherent and flushing hot L1/L2/L3 lines to DRAM wastes CPU.
+        return 0;
+    }
     original(address, len)
 }
 
@@ -343,7 +391,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}, setter entries {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -352,6 +400,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        SETTING_CALLS.load(Ordering::Relaxed),
     );
 }
 
@@ -924,9 +973,14 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
+        SETTING_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
         SETTING.fetch_add(1, Ordering::SeqCst);
+        drop(materials);
+        if opt_fast_matbind() >= 2 {
+            flush_process_write_buffers();
+        }
         Setting(material)
     }
 }
@@ -1142,7 +1196,11 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    fence(Ordering::SeqCst);
+    if opt_fast_matbind() >= 2 {
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    } else {
+        fence(Ordering::SeqCst);
+    }
     if SETTING.load(Ordering::Relaxed) != 0 {
         setters_done(material);
     }
@@ -1363,6 +1421,103 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
 /// How often the finish job was spared an object its map does not hold.
 static UNHELD: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+struct FastPool {
+    base: usize,
+    stride: usize,
+    generations: usize,
+    /// Power-of-two shift if `stride` is a power of two, else `u8::MAX`.
+    pow2_shift: u8,
+    /// Exact 64-bit reciprocal `floor(2^64 / stride) + 1` for `diff <= u32::MAX`.
+    recip: u64,
+}
+
+impl FastPool {
+    #[inline]
+    fn from_raw(base: usize, stride: usize, generations: usize) -> Option<Self> {
+        if stride == 0 || generations == 0 {
+            return None;
+        }
+        let (pow2_shift, recip) = if stride.is_power_of_two() {
+            (stride.trailing_zeros() as u8, 0)
+        } else {
+            (u8::MAX, ((1u128 << 64) / (stride as u128) + 1) as u64)
+        };
+        Some(Self { base, stride, generations, pow2_shift, recip })
+    }
+
+    #[inline]
+    fn div(&self, diff: usize) -> usize {
+        if self.pow2_shift != u8::MAX {
+            diff >> self.pow2_shift
+        } else if diff <= u32::MAX as usize {
+            (((diff as u128) * (self.recip as u128)) >> 64) as usize
+        } else {
+            diff / self.stride
+        }
+    }
+}
+
+#[inline]
+unsafe fn map_holds_simd(groups_n: u32, groups: usize, map_group: usize, key: u32) -> bool {
+    if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
+        return false;
+    }
+    let mut h = key ^ (key >> 16);
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    let tag = (h & 0x7F) as u8;
+    let mask = groups_n - 1;
+    let mut group = (h >> 7) & mask;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        // SAFETY: x86-64 guarantees SSE2; `at` points to a live 16-byte SwissTable control group.
+        unsafe {
+            let tag_v = _mm_set1_epi8(tag as i8);
+            let empty_v = _mm_set1_epi8(0x80u8 as i8);
+            for _ in 0..groups_n {
+                let at = groups + map_group * group as usize;
+                let ctrl = _mm_loadu_si128(at as *const _);
+                let mut hits = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, tag_v)) as u32;
+                while hits != 0 {
+                    let i = hits.trailing_zeros() as usize;
+                    if load::<u32>(at + 16 + 8 * i) == key {
+                        return true;
+                    }
+                    hits &= hits - 1;
+                }
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, empty_v)) != 0 {
+                    return false;
+                }
+                group = (group + 1) & mask;
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for _ in 0..groups_n {
+            let at = groups + map_group * group as usize;
+            let mut empty = false;
+            for i in 0..16 {
+                let control: u8 = unsafe { load(at + i) };
+                if control == tag && unsafe { load::<u32>(at + 16 + 8 * i) } == key {
+                    return true;
+                }
+                empty |= control == 0x80;
+            }
+            if empty {
+                return false;
+            }
+            group = (group + 1) & mask;
+        }
+        false
+    }
+}
+
 /// Calls the finish job `original` for `vis`, but first asks the frame's
 /// instance map for every object of the view's list as the job will: the
 /// job's own probe has no end, so one object the map does not hold keeps it
@@ -1397,6 +1552,71 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
+        let first = if opt_simd_viewfinish() {
+            // Hoist map header + lazily cache all 32 pool descriptors (reciprocal mul, zero DIVs) + SSE2 SwissTable.
+            let groups_n = global::<u32>(image + v.map);
+            let groups: usize = global(image + v.map + size_of::<u64>());
+            let map_group = v.map_group;
+            let mut pool_cache: [Option<Option<FastPool>>; 32] = [None; 32];
+            let mut found_first: Option<usize> = None;
+            for i in 0..count {
+                let entry = entries + v.entry * i;
+                let entity: usize = load(entry + v.entry_entity_at);
+                if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
+                    continue;
+                }
+                let object: usize = load(entry + v.entry_object_at);
+                let key = if object == 0 {
+                    0x1FFFFu32
+                } else {
+                    let pool = (load::<u8>(object + v.pool_at) as usize) & 0x1F;
+                    let cached = match pool_cache[pool] {
+                        Some(p) => p,
+                        None => {
+                            let descriptor: usize = global(image + v.pools + size_of::<u64>() * pool);
+                            let p = if descriptor == 0 {
+                                None
+                            } else {
+                                FastPool::from_raw(
+                                    load(descriptor),
+                                    load::<u32>(descriptor + v.pool_stride_at) as usize,
+                                    load(descriptor + v.pool_generations_at),
+                                )
+                            };
+                            pool_cache[pool] = Some(p);
+                            p
+                        }
+                    };
+                    let Some(fp) = cached else { continue };
+                    if object < fp.base {
+                        continue;
+                    }
+                    let index = fp.div(object - fp.base) as u32 & 0x1FFFF;
+                    let generation: u32 = load(fp.generations + size_of::<u32>() * index as usize);
+                    index | (pool as u32) << 17 | (generation << 5) & 0xFFC0_0000
+                };
+                if !map_holds_simd(groups_n, groups, map_group, key) {
+                    found_first = Some(i);
+                    break;
+                }
+            }
+            found_first
+        } else {
+            (0..count).find(|&i| {
+                let entry = entries + v.entry * i;
+                let entity: usize = load(entry + v.entry_entity_at);
+                if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
+                    return false;
+                }
+                let object: usize = load(entry + v.entry_object_at);
+                let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
+                let Some(key) = instance_key(v, image, object, pool) else { return false };
+                !map_holds(v, image, key)
+            })
+        };
+        let Some(first) = first else {
+            return original(vis);
+        };
         let unheld = |i: usize| -> Option<(usize, u32, usize)> {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
@@ -1407,9 +1627,6 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
             let key = instance_key(v, image, object, pool)?;
             (!map_holds(v, image, key)).then_some((object, key, pool))
-        };
-        let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
-            return original(vis);
         };
         // Eight-byte words, as aligned as the title's entries.
         let words = v.entry / size_of::<u64>();
