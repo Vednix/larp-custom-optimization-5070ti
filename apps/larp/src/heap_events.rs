@@ -17,35 +17,46 @@ use larp_hle::heapfeed::{self, Event};
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
+fn env_default_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    }
+}
+
 fn opt_no_clwb() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_OPT_NO_CLWB")
-            .ok()
-            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
-    })
+    *ON.get_or_init(|| env_default_on("LARP_OPT_NO_CLWB"))
 }
 
 fn opt_simd_viewfinish() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_OPT_SIMD_VIEWFINISH")
-            .ok()
-            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
-    })
+    *ON.get_or_init(|| env_default_on("LARP_OPT_SIMD_VIEWFINISH"))
 }
 
-/// `LARP_OPT_FAST_MATBIND`:
+/// `LARP_OPT_FAST_MATBIND` (default `2`):
+/// - `0` / `off`: original per-draw `lock or` fence
 /// - `1`: flat-cached offsets + shift-by-4 handle indexing (keeps `lock or` fence)
 /// - `2`: asymmetric Windows `FlushProcessWriteBuffers()` barrier in `Setting::new`
 ///        so `material_binding` avoids the per-draw StoreLoad fence altogether
 fn opt_fast_matbind() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        std::env::var("LARP_OPT_FAST_MATBIND")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .unwrap_or(0)
+    *MODE.get_or_init(|| match std::env::var("LARP_OPT_FAST_MATBIND") {
+        Ok(v) => {
+            let s = v.trim();
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+                0
+            } else {
+                s.parse::<u8>().unwrap_or(2)
+            }
+        }
+        Err(_) => 2,
     })
 }
 

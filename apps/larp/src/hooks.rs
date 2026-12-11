@@ -2085,24 +2085,29 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: RAGE9 wake_workers detour not placed: {e}"),
         }
     }
-    let env_on = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    let env_default_on = |name: &str| match std::env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
     };
-    // 1. LARP_OPT_NO_CLWB=1: eliminate unhooked Xbox UMA CLWB cache-writeback loop at `0x4ecc83b`
+    // 1. LARP_OPT_NO_CLWB (default ON): eliminate unhooked Xbox UMA CLWB cache-writeback loop at `0x4ecc83b`
     //    (`0x4e4b670` and `0x532f140` are skipped in `heap_events::written_back` & `planes_written_back`;
     //     `0x50f75c0` is already bypassed by `streamed_final::chunks_placed`).
-    if env_on("LARP_OPT_NO_CLWB") {
+    if env_default_on("LARP_OPT_NO_CLWB") {
         const CLWB2_OLD: [u8; 6] = [0x8b, 0x05, 0xbf, 0xa7, 0x71, 0x02];
         const CLWB2_NEW: [u8; 6] = [0xeb, 0x1b, 0x90, 0x90, 0x90, 0x90];
         // SAFETY: verified retail build 1.0.2.1 exact bytes before title threads start.
         let r2 = unsafe { larp_loader::patch(base + 0x04EC_C83B, &CLWB2_OLD, &CLWB2_NEW) };
         tracing::info!(clwb2 = ?r2.is_ok(), "hook (LARP_OPT_NO_CLWB): bypassed all Xbox CLWB loops (+0x4e4b670, +0x4ecc83b, +0x50f75c0, +0x532f140)");
     }
-    // 2. LARP_OPT_NO_REDUNDANT_MFENCE=1: NOP all 17 verified architecturally redundant `mfence` sites
+    // 2. LARP_OPT_NO_REDUNDANT_MFENCE (default ON): NOP all 17 verified architecturally redundant `mfence` sites
     //    immediately adjacent to `lock` instructions + 3 redundant `sfence` sites on TSO CPU memory.
-    if env_on("LARP_OPT_NO_REDUNDANT_MFENCE") {
+    if env_default_on("LARP_OPT_NO_REDUNDANT_MFENCE") {
         const MF_OLD: [u8; 3] = [0x0f, 0xae, 0xf0];
         const SF_OLD: [u8; 3] = [0x0f, 0xae, 0xf8];
         const NOP3: [u8; 3] = [0x90, 0x90, 0x90];
@@ -2130,8 +2135,8 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
         }
         tracing::info!(mf_ok, sf_ok, "hook (LARP_OPT_NO_REDUNDANT_MFENCE): NOPed 17 redundant mfences + 3 redundant sfences");
     }
-    // 5. LARP_OPT_NTSTORE_MEMSET=1: convert `vmovntdq` + `sfence` 0xFF-fill (`0x4f181e0..0x4f1826f`) to cached `vmovdqa`.
-    if env_on("LARP_OPT_NTSTORE_MEMSET") {
+    // 5. LARP_OPT_NTSTORE_MEMSET (default ON): convert `vmovntdq` + `sfence` 0xFF-fill (`0x4f181e0..0x4f1826f`) to cached `vmovdqa`.
+    if env_default_on("LARP_OPT_NTSTORE_MEMSET") {
         let mut old = [0u8; 0x8f];
         let mut new = [0u8; 0x8f];
         // SAFETY: mapped title image, before title threads start.
@@ -2154,9 +2159,9 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
             }
         }
     }
-    // 3. LARP_OPT_TTAS_RAGELOCK=1: replace RFO-hammering `lock cmpxchg` + `call pause` spin loop in
+    // 3. LARP_OPT_TTAS_RAGELOCK (default ON): replace RFO-hammering `lock cmpxchg` + `call pause` spin loop in
     //    `RAGE_LOCK` (`0x4b40`, 14,456 callers) with a read-only TTAS check + inline `pause`.
-    if env_on("LARP_OPT_TTAS_RAGELOCK") {
+    if env_default_on("LARP_OPT_TTAS_RAGELOCK") {
         const OLD_43: [u8; 43] = [
             0x85, 0xed, 0x74, 0x1d,
             0x49, 0xbe, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
@@ -2187,9 +2192,9 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
         let r = unsafe { larp_loader::patch(base + 0x0000_4B8A, &OLD_43, &NEW_43) };
         tracing::info!(ok = r.is_ok(), "hook (LARP_OPT_TTAS_RAGELOCK): patched RAGE_LOCK (0x4b8a) to TTAS + inline pause");
     }
-    // 4. LARP_OPT_AUDIO_NO_NTSTORE=1: convert 1 KiB audio mix buffer zeroer (`0x4d9f6c0..0x4d9f7ba`)
+    // 4. LARP_OPT_AUDIO_NO_NTSTORE (default ON): convert 1 KiB audio mix buffer zeroer (`0x4d9f6c0..0x4d9f7ba`)
     //    from non-temporal `vmovntps` + `sfence` to L1-cached `vmovaps` (keeps audio buffer hot in L1).
-    if env_on("LARP_OPT_AUDIO_NO_NTSTORE") {
+    if env_default_on("LARP_OPT_AUDIO_NO_NTSTORE") {
         let mut old = [0u8; 250];
         let mut new = [0u8; 250];
         // SAFETY: mapped title image, before title threads start.
@@ -3709,10 +3714,15 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
     static NO_CLWB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let skip_clwb = *NO_CLWB.get_or_init(|| {
-        std::env::var("LARP_OPT_NO_CLWB")
-            .ok()
-            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    let skip_clwb = *NO_CLWB.get_or_init(|| match std::env::var("LARP_OPT_NO_CLWB") {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
     });
     // SAFETY: the function as it was (`tex_bink_writeback_frame_planes` only runs 5 `clwb` loops).
     let result = if skip_clwb {

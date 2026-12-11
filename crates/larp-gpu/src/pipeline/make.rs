@@ -38,29 +38,32 @@ use std::time::{Duration, Instant};
 use super::{PipelineKey, Shader};
 use super::host::{GraphicsState, HostPipeline};
 
-/// `LARP_D3D_BG_THROTTLE`: throttles NVIDIA/D3D12 `"D3D Background Thread*"`
+/// `LARP_D3D_BG_THROTTLE` (default `pin2`): throttles NVIDIA/D3D12 `"D3D Background Thread*"`
 /// threads once menu-hold preloading completes so background driver shader optimization
 /// cannot preempt RAGE9 simulation/subrender threads on 8-core CPUs.
+/// - `0` / `off` / `false`: disabled
 /// - `1` / `idle`: `THREAD_PRIORITY_IDLE` (-15)
 /// - `low` / `lowest`: `THREAD_PRIORITY_LOWEST` (-2)
 /// - `pin1`: `THREAD_PRIORITY_IDLE` (-15) + confine to last 1 logical CPU
-/// - `pin2`: `THREAD_PRIORITY_IDLE` (-15) + confine to last 2 logical CPUs (1 SMT core)
+/// - `pin2` (default): `THREAD_PRIORITY_IDLE` (-15) + confine to last 2 logical CPUs (1 SMT core)
 fn d3d_bg_throttle_mode() -> Option<(i32, usize)> {
     static MODE: OnceLock<Option<(i32, usize)>> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let v = std::env::var("LARP_D3D_BG_THROTTLE").ok()?;
-        let s = v.trim().to_ascii_lowercase();
-        if s == "1" || s == "idle" || s == "true" {
-            Some((-15, 0))
-        } else if s == "low" || s == "lowest" || s == "2" {
-            Some((-2, 0))
-        } else if s == "pin1" {
-            Some((-15, 1))
-        } else if s == "pin2" {
-            Some((-15, 2))
-        } else {
-            None
+    *MODE.get_or_init(|| match std::env::var("LARP_D3D_BG_THROTTLE") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            if s == "0" || s == "off" || s == "false" || s == "no" {
+                None
+            } else if s == "1" || s == "idle" || s == "true" {
+                Some((-15, 0))
+            } else if s == "low" || s == "lowest" || s == "2" {
+                Some((-2, 0))
+            } else if s == "pin1" {
+                Some((-15, 1))
+            } else {
+                Some((-15, 2))
+            }
         }
+        Err(_) => Some((-15, 2)),
     })
 }
 
@@ -1697,9 +1700,18 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// load: default ON (disable with `0` / `off` / `false`).
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    match value {
+        Some(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        None => true,
+    }
 }
 
 fn keep_world_load() -> bool {
@@ -2940,14 +2952,14 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
+    fn keep_world_load_is_on_unless_disabled() {
+        assert!(parse_keep_world_load(None));
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
         assert!(!parse_keep_world_load(Some("0")));
         assert!(!parse_keep_world_load(Some(" 0 ")));
+        assert!(!parse_keep_world_load(Some("off")));
+        assert!(!parse_keep_world_load(Some("false")));
     }
 
     #[test]
