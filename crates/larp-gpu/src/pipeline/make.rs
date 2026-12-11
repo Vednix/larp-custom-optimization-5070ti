@@ -38,29 +38,37 @@ use std::time::{Duration, Instant};
 use super::{PipelineKey, Shader};
 use super::host::{GraphicsState, HostPipeline};
 
-/// `LARP_D3D_BG_THROTTLE`: lowers OS priority of NVIDIA/D3D12 `"D3D Background Thread*"`
+/// `LARP_D3D_BG_THROTTLE`: throttles NVIDIA/D3D12 `"D3D Background Thread*"`
 /// threads once menu-hold preloading completes so background driver shader optimization
 /// cannot preempt RAGE9 simulation/subrender threads on 8-core CPUs.
 /// - `1` / `idle`: `THREAD_PRIORITY_IDLE` (-15)
 /// - `low` / `lowest`: `THREAD_PRIORITY_LOWEST` (-2)
-fn d3d_bg_throttle_priority() -> Option<i32> {
-    static PRIO: OnceLock<Option<i32>> = OnceLock::new();
-    *PRIO.get_or_init(|| {
+/// - `pin1`: `THREAD_PRIORITY_IDLE` (-15) + confine to last 1 logical CPU
+/// - `pin2`: `THREAD_PRIORITY_IDLE` (-15) + confine to last 2 logical CPUs (1 SMT core)
+fn d3d_bg_throttle_mode() -> Option<(i32, usize)> {
+    static MODE: OnceLock<Option<(i32, usize)>> = OnceLock::new();
+    *MODE.get_or_init(|| {
         let v = std::env::var("LARP_D3D_BG_THROTTLE").ok()?;
         let s = v.trim().to_ascii_lowercase();
         if s == "1" || s == "idle" || s == "true" {
-            Some(-15)
+            Some((-15, 0))
         } else if s == "low" || s == "lowest" || s == "2" {
-            Some(-2)
+            Some((-2, 0))
+        } else if s == "pin1" {
+            Some((-15, 1))
+        } else if s == "pin2" {
+            Some((-15, 2))
         } else {
             None
         }
     })
 }
 
-fn throttle_d3d_background_threads(priority: i32) -> usize {
+fn throttle_d3d_background_threads(priority: i32, pin_cpus: usize) -> (usize, usize) {
     use std::ffi::c_void;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SET_INFORMATION: u32 = 0x0020;
+    const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     const INVALID_HANDLE_VALUE: isize = -1;
@@ -85,16 +93,26 @@ fn throttle_d3d_background_threads(priority: i32) -> usize {
         fn GetThreadDescription(thread: isize, desc: *mut *mut u16) -> i32;
         fn GetThreadPriority(thread: isize) -> i32;
         fn SetThreadPriority(thread: isize, prio: i32) -> i32;
+        fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
         fn CloseHandle(handle: isize) -> i32;
     }
 
-    // SAFETY: Win32 ToolHelp + thread priority query/set restricted to threads of our own process.
+    let ncpu = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
+    let affinity_mask: usize = if pin_cpus == 1 {
+        1usize << (ncpu - 1)
+    } else if pin_cpus >= 2 {
+        (1usize << (ncpu - 1)) | (1usize << (ncpu.saturating_sub(2)))
+    } else {
+        0
+    };
+
+    // SAFETY: Win32 ToolHelp + thread priority/affinity restricted to threads of our own process.
     unsafe {
         let pid = GetCurrentProcessId();
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == 0 || snap == INVALID_HANDLE_VALUE {
-            return 0;
+            return (0, 0);
         }
         let mut entry = ThreadEntry32 {
             dw_size: size_of::<ThreadEntry32>() as u32,
@@ -105,12 +123,16 @@ fn throttle_d3d_background_threads(priority: i32) -> usize {
             tp_delta_pri: 0,
             dw_flags: 0,
         };
+        let mut found = 0usize;
         let mut changed = 0usize;
         if Thread32First(snap, &mut entry) != 0 {
             loop {
                 if entry.th32_owner_process_id == pid {
                     let h = OpenThread(
-                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+                        THREAD_QUERY_INFORMATION
+                            | THREAD_SET_INFORMATION
+                            | THREAD_QUERY_LIMITED_INFORMATION
+                            | THREAD_SET_LIMITED_INFORMATION,
                         0,
                         entry.th32_thread_id,
                     );
@@ -124,7 +146,15 @@ fn throttle_d3d_background_threads(priority: i32) -> usize {
                             let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc_ptr, len));
                             LocalFree(desc_ptr.cast());
                             if name.starts_with("D3D Background Thread") {
+                                found += 1;
+                                let mut did = false;
                                 if GetThreadPriority(h) != priority && SetThreadPriority(h, priority) != 0 {
+                                    did = true;
+                                }
+                                if affinity_mask != 0 && SetThreadAffinityMask(h, affinity_mask) != 0 {
+                                    did = true;
+                                }
+                                if did {
                                     changed += 1;
                                 }
                             }
@@ -139,7 +169,7 @@ fn throttle_d3d_background_threads(priority: i32) -> usize {
             }
         }
         CloseHandle(snap);
-        changed
+        (found, changed)
     }
 }
 
@@ -1911,13 +1941,13 @@ fn progress() {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if !HOLD.load(Ordering::Relaxed)
-                && let Some(prio) = d3d_bg_throttle_priority()
+                && let Some((prio, pin_cpus)) = d3d_bg_throttle_mode()
                 && last_bg_throttle.elapsed() >= Duration::from_secs(5)
             {
                 last_bg_throttle = Instant::now();
-                let n = throttle_d3d_background_threads(prio);
+                let (found, n) = throttle_d3d_background_threads(prio, pin_cpus);
                 if n > 0 {
-                    tracing::info!(throttled = n, priority = prio, "pipelines (LARP_D3D_BG_THROTTLE): lowered D3D Background Thread priority");
+                    tracing::info!(found, throttled = n, priority = prio, pin_cpus, "pipelines (LARP_D3D_BG_THROTTLE): throttled D3D Background Threads");
                 }
             }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -1978,10 +2008,10 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if let Some(prio) = d3d_bg_throttle_priority() {
-                        let n = throttle_d3d_background_threads(prio);
+                    if let Some((prio, pin_cpus)) = d3d_bg_throttle_mode() {
+                        let (found, n) = throttle_d3d_background_threads(prio, pin_cpus);
                         last_bg_throttle = Instant::now();
-                        tracing::info!(throttled = n, priority = prio, "pipelines (LARP_D3D_BG_THROTTLE): lowered D3D Background Thread priority after preload");
+                        tracing::info!(found, throttled = n, priority = prio, pin_cpus, "pipelines (LARP_D3D_BG_THROTTLE): throttled D3D Background Threads after preload");
                     }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);

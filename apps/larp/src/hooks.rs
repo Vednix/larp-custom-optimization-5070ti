@@ -2090,26 +2090,69 @@ pub fn cpu_engine_tuning(blake3_hex: &str, base: usize) {
             .ok()
             .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
     };
-    // 1. LARP_OPT_NO_CLWB=1: eliminate unhooked Xbox UMA CLWB cache-writeback loops on PC
-    //    (`0x4ecc83b` edx==0 branch and `0x50f75c0` 31-caller cache writeback helper;
-    //     `0x4e4b670` and `0x532f140` are skipped in `heap_events::written_back` & `planes_written_back`).
+    // 1. LARP_OPT_NO_CLWB=1: eliminate unhooked Xbox UMA CLWB cache-writeback loop at `0x4ecc83b`
+    //    (`0x4e4b670` and `0x532f140` are skipped in `heap_events::written_back` & `planes_written_back`;
+    //     `0x50f75c0` is already bypassed by `streamed_final::chunks_placed`).
     if env_on("LARP_OPT_NO_CLWB") {
         const CLWB2_OLD: [u8; 6] = [0x8b, 0x05, 0xbf, 0xa7, 0x71, 0x02];
         const CLWB2_NEW: [u8; 6] = [0xeb, 0x1b, 0x90, 0x90, 0x90, 0x90];
-        const CLWB3_OLD: [u8; 7] = [0x48, 0x8b, 0x05, 0xf9, 0x64, 0xd2, 0x04];
-        const CLWB3_NEW: [u8; 7] = [0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
         // SAFETY: verified retail build 1.0.2.1 exact bytes before title threads start.
         let r2 = unsafe { larp_loader::patch(base + 0x04EC_C83B, &CLWB2_OLD, &CLWB2_NEW) };
-        let r3 = unsafe { larp_loader::patch(base + 0x050F_75C0, &CLWB3_OLD, &CLWB3_NEW) };
-        tracing::info!(clwb2 = ?r2.is_ok(), clwb3 = ?r3.is_ok(), "hook (LARP_OPT_NO_CLWB): bypassed Xbox CLWB cache writeback loops (+0x4e4b670, +0x4ecc83b, +0x50f75c0, +0x532f140)");
+        tracing::info!(clwb2 = ?r2.is_ok(), "hook (LARP_OPT_NO_CLWB): bypassed all Xbox CLWB loops (+0x4e4b670, +0x4ecc83b, +0x50f75c0, +0x532f140)");
     }
-    // 2. LARP_OPT_NO_REDUNDANT_MFENCE=1: NOP redundant `mfence` immediately after `lock inc` at `0x4fb9af2`.
+    // 2. LARP_OPT_NO_REDUNDANT_MFENCE=1: NOP all 17 verified architecturally redundant `mfence` sites
+    //    immediately adjacent to `lock` instructions + 3 redundant `sfence` sites on TSO CPU memory.
     if env_on("LARP_OPT_NO_REDUNDANT_MFENCE") {
-        const OLD: [u8; 3] = [0x0f, 0xae, 0xf0];
-        const NEW: [u8; 3] = [0x90, 0x90, 0x90];
-        // SAFETY: `lock inc` at `0x4fb9aea` is already a full x86-64 architectural barrier.
-        let r = unsafe { larp_loader::patch(base + 0x04FB_9AF2, &OLD, &NEW) };
-        tracing::info!(ok = r.is_ok(), "hook (LARP_OPT_NO_REDUNDANT_MFENCE): NOPed redundant mfence after lock inc at title+0x4fb9af2");
+        const MF_OLD: [u8; 3] = [0x0f, 0xae, 0xf0];
+        const SF_OLD: [u8; 3] = [0x0f, 0xae, 0xf8];
+        const NOP3: [u8; 3] = [0x90, 0x90, 0x90];
+        const MF_RVAS: [usize; 17] = [
+            0x0006_FFCF, 0x00C4_0D68, 0x00CA_52F0, 0x00FC_F052,
+            0x0126_714D, 0x0130_7FD0, 0x016F_5A40, 0x044B_8AB2,
+            0x044B_8EE2, 0x0486_DDED, 0x04ED_8B3F, 0x04F6_7681,
+            0x04FB_9AF2, 0x0502_6BA6, 0x0504_44AB, 0x052D_DB2E,
+            0x054C_DFB1,
+        ];
+        const SF_RVAS: [usize; 3] = [0x017E_A3B9, 0x002A_5C38, 0x0065_FF7B];
+        let mut mf_ok = 0usize;
+        for rva in MF_RVAS {
+            // SAFETY: each site is verified adjacent to a `lock` instruction (full x86-64 StoreLoad barrier).
+            if unsafe { larp_loader::patch(base + rva, &MF_OLD, &NOP3) }.is_ok() {
+                mf_ok += 1;
+            }
+        }
+        let mut sf_ok = 0usize;
+        for rva in SF_RVAS {
+            // SAFETY: verified normal TSO CPU RAM stores / immediately before `lock inc`.
+            if unsafe { larp_loader::patch(base + rva, &SF_OLD, &NOP3) }.is_ok() {
+                sf_ok += 1;
+            }
+        }
+        tracing::info!(mf_ok, sf_ok, "hook (LARP_OPT_NO_REDUNDANT_MFENCE): NOPed 17 redundant mfences + 3 redundant sfences");
+    }
+    // 5. LARP_OPT_NTSTORE_MEMSET=1: convert `vmovntdq` + `sfence` 0xFF-fill (`0x4f181e0..0x4f1826f`) to cached `vmovdqa`.
+    if env_on("LARP_OPT_NTSTORE_MEMSET") {
+        let mut old = [0u8; 0x8f];
+        let mut new = [0u8; 0x8f];
+        // SAFETY: mapped title image, before title threads start.
+        unsafe {
+            std::ptr::copy_nonoverlapping((base + 0x04F1_81E0) as *const u8, old.as_mut_ptr(), 0x8f);
+        }
+        if old[0..3] == [0x83, 0xfa, 0x10] && old[0x8c..0x8f] == [0x0f, 0xae, 0xf8] {
+            new.copy_from_slice(&old);
+            let mut patched = 0usize;
+            for i in 0..0x89 {
+                if new[i] == 0xc5 && (new[i + 1] == 0xf9 || new[i + 1] == 0xfd) && new[i + 2] == 0xe7 {
+                    new[i + 2] = 0x7f; // vmovntdq -> vmovdqa
+                    patched += 1;
+                }
+            }
+            if patched == 10 {
+                new[0x8c..0x8f].copy_from_slice(&[0x90, 0x90, 0x90]); // NOP sfence
+                let r = unsafe { larp_loader::patch(base + 0x04F1_81E0, &old, &new) };
+                tracing::info!(ok = r.is_ok(), patched, "hook (LARP_OPT_NTSTORE_MEMSET): converted 10x vmovntdq + sfence to cached vmovdqa at title+0x4f181e0");
+            }
+        }
     }
     // 3. LARP_OPT_TTAS_RAGELOCK=1: replace RFO-hammering `lock cmpxchg` + `call pause` spin loop in
     //    `RAGE_LOCK` (`0x4b40`, 14,456 callers) with a read-only TTAS check + inline `pause`.
